@@ -283,6 +283,121 @@ class TestNvFp4MoeDispatch(CustomTestCase):
                 else:
                     warn.assert_not_called()
 
+    def test_humming_fp8_linear_handles_unserialized_scalar_channel_and_sentinel_scales(
+        self,
+    ):
+        from sglang.srt.layers.quantization.fp8_utils import Fp8GemmRunnerBackend
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp8Config,
+            ModelOptFp8LinearMethod,
+        )
+
+        with (
+            mock.patch.object(
+                modelopt_quant,
+                "get_fp8_gemm_runner_backend",
+                return_value=Fp8GemmRunnerBackend.HUMMING,
+            ),
+            mock.patch.object(
+                modelopt_quant, "humming_fp8_supported", return_value=True
+            ),
+            mock.patch.object(modelopt_quant, "is_cuda", return_value=False),
+            mock.patch.object(modelopt_quant.logger, "warning_once") as warn,
+        ):
+            unserialized = ModelOptFp8LinearMethod(
+                ModelOptFp8Config(is_checkpoint_fp8_serialized=False)
+            )
+            self.assertFalse(unserialized.use_humming)
+            warn.assert_called_once()
+
+            serialized = ModelOptFp8LinearMethod(
+                ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+            )
+            self.assertTrue(serialized.use_humming)
+
+        # 1. 0-D scalar weight_scale and unloaded sentinel input_scale.
+        seen_layers = []
+
+        def _capture(layer):
+            seen_layers.append(
+                (
+                    layer.weight_scale.data.clone(),
+                    hasattr(layer, "input_scale"),
+                )
+            )
+
+        with mock.patch.object(
+            modelopt_quant, "prepare_fp8_layer_for_humming", side_effect=_capture
+        ):
+            layer_scalar = torch.nn.Module()
+            layer_scalar.logical_widths = [8]
+            layer_scalar.weight_scale = torch.nn.Parameter(
+                torch.tensor(0.25), requires_grad=False
+            )
+            layer_scalar.input_scale = torch.nn.Parameter(
+                torch.full((1,), torch.finfo(torch.float32).min), requires_grad=False
+            )
+            serialized.process_weights_after_loading(layer_scalar)
+
+            # 2. Already per-channel weight_scale on a single-partition layer.
+            layer_channel = torch.nn.Module()
+            layer_channel.logical_widths = [8]
+            ch_scales = torch.linspace(0.1, 0.8, 8)
+            layer_channel.weight_scale = torch.nn.Parameter(
+                ch_scales.clone(), requires_grad=False
+            )
+            layer_channel.input_scale = torch.nn.Parameter(
+                torch.tensor([0.5]), requires_grad=False
+            )
+            serialized.process_weights_after_loading(layer_channel)
+
+        torch.testing.assert_close(seen_layers[0][0], torch.tensor([0.25]))
+        self.assertFalse(seen_layers[0][1])
+        torch.testing.assert_close(seen_layers[1][0], ch_scales)
+        self.assertTrue(seen_layers[1][1])
+
+    def test_humming_override_and_empty_lm_head_metas_and_moe_fusion_guards(self):
+        from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+        from sglang.srt.layers.moe.moe_runner import humming as humming_runner
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp4Config,
+            ModelOptFp4LinearMethod,
+            ModelOptFp8Config,
+            ModelOptMixedPrecisionConfig,
+        )
+
+        # --quantization humming must not be overridden back to modelopt_*.
+        for cfg_cls, hf_cfg in (
+            (ModelOptFp8Config, {"quant_method": "modelopt_fp8"}),
+            (ModelOptFp4Config, {"quant_method": "modelopt_fp4"}),
+            (ModelOptMixedPrecisionConfig, {"quant_method": "modelopt_mixed"}),
+        ):
+            self.assertIsNone(cfg_cls.override_quantization_method(hf_cfg, "humming"))
+
+        # Empty or None humming_metas on an unquantized lm_head must not raise.
+        method = ModelOptFp4LinearMethod(ModelOptFp4Config())
+        for bad_metas in (None, {}):
+            lm_head = SimpleNamespace(
+                weight=torch.empty((8, 8), dtype=torch.bfloat16),
+                humming_metas=bad_metas,
+            )
+            self.assertFalse(should_apply_lm_head_quant_method(lm_head, method))
+
+        # W2 SiLU+FP8 fusion must refuse non-gated, custom alpha/beta, and fp32-keep.
+        for cfg_kwargs in (
+            {"is_gated": False},
+            {"gemm1_alpha": 1.702},
+            {"gemm1_beta": 1.0},
+            {"silu_mul_keep_fp32": True},
+            {"swiglu_limit": 7.0},
+        ):
+            runner = object.__new__(humming_runner.HummingRunnerCore)
+            runner.activation = "silu"
+            runner.swiglu_limit = cfg_kwargs.get("swiglu_limit")
+            runner.config = MoeRunnerConfig(**cfg_kwargs)
+            runner.layer = SimpleNamespace(humming_metas={"w2": SimpleNamespace()})
+            self.assertFalse(runner._can_fuse_silu_and_mul_w2())
+
     def test_routed_trtllm_takes_the_trtllm_path(self):
         for backend in (
             MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED,

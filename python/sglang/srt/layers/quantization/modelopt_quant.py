@@ -546,7 +546,13 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         super().__init__()
         self.quant_config = quant_config
         self.use_humming = get_fp8_gemm_runner_backend().is_humming()
-        if self.use_humming and not humming_fp8_supported():
+        if self.use_humming and not quant_config.is_checkpoint_fp8_serialized:
+            logger.warning_once(
+                "--fp8-gemm-backend=humming requires a serialized FP8 checkpoint; "
+                "using the default FP8 kernels."
+            )
+            self.use_humming = False
+        elif self.use_humming and not humming_fp8_supported():
             logger.warning_once(
                 "--fp8-gemm-backend=humming needs CUDA SM89+; using the default "
                 "FP8 kernels."
@@ -631,18 +637,22 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         if self.use_humming:
             # Humming takes per-channel scales, so fused projections keep their
             # checkpoint weights instead of being requantized to the max scale.
-            weight_scale = layer.weight_scale.data
-            if torch.all(weight_scale == weight_scale[0]):
+            weight_scale = layer.weight_scale.data.reshape(-1)
+            if weight_scale.numel() == 1 or torch.all(weight_scale == weight_scale[0]):
                 weight_scale = weight_scale[:1]
-            else:
+            elif weight_scale.numel() == len(layer.logical_widths):
                 weight_scale = convert_to_channelwise(
                     weight_scale, layer.logical_widths
                 )
             layer.weight_scale = Parameter(weight_scale, requires_grad=False)
-            if getattr(layer, "input_scale", None) is not None:
-                layer.input_scale = Parameter(
-                    layer.input_scale.data.max(), requires_grad=False
-                )
+            raw_input_scale = getattr(layer, "input_scale", None)
+            if raw_input_scale is not None:
+                max_input_scale = raw_input_scale.data.max()
+                if max_input_scale.item() > 0:
+                    layer.input_scale = Parameter(max_input_scale, requires_grad=False)
+                else:
+                    # Placeholder from create_weights was never loaded; use dynamic FP8.
+                    del layer.input_scale
             prepare_fp8_layer_for_humming(layer)
             return
         max_w_scale, quantized_weight = requantize_with_max_scale(

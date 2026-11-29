@@ -29,9 +29,15 @@ _REQUANT_CHUNK_N = 16384
 _NUM_STREAM_K_LOCKS = 2048
 
 
+def _current_device_capability() -> tuple[int, int]:
+    if torch.cuda.is_available():
+        return get_device_capability(torch.cuda.current_device())
+    return get_device_capability()
+
+
 def humming_fp8_supported() -> bool:
     """Humming FP8 kernels (W8A8, and W4A8 for NVFP4) require CUDA SM89+."""
-    return is_cuda() and get_device_capability() >= _SM89
+    return is_cuda() and _current_device_capability() >= _SM89
 
 
 def nvfp4_humming_quant_mode() -> str:
@@ -82,7 +88,7 @@ def prepare_nvfp4_layer_for_humming(layer: torch.nn.Module, group_size: int) -> 
     compute_dtype = torch.float16 if use_f16_accum else orig_dtype
     # One global scale per fused projection, repeated across that projection's
     # rows. Taking the max would mix Q/K/V (or gate/up) scales.
-    global_scale = layer.weight_scale_2.repeat_interleave(
+    global_scale = layer.weight_scale_2.reshape(-1).repeat_interleave(
         torch.tensor(layer.logical_widths, device=layer.weight.device)
     )[:, None]
     _prepare_sublayer(
@@ -297,7 +303,7 @@ def prepare_moe_nvfp4_layer_for_humming(
 
 
 def _validate_nvfp4_humming(group_size: int, label: str) -> None:
-    if not is_cuda() or get_device_capability() < _SM80:
+    if not is_cuda() or _current_device_capability() < _SM80:
         raise ValueError(f"{label} requires an NVIDIA SM80+ GPU.")
     if group_size != 16:
         raise ValueError(f"{label} requires group_size=16, got {group_size}.")
@@ -396,7 +402,7 @@ def _prepare_sublayer(
     )
     if not use_fp8:
         tensors = {
-            "weight": weight.view(torch.int32),
+            "weight": weight.contiguous().view(torch.int32),
             "weight_scale": (weight_scale.float() * global_scale).to(params_dtype),
         }
     else:

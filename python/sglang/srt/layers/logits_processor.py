@@ -1906,14 +1906,15 @@ def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:
     # ModelOpt lm_head kernel when the runtime quantization state matches it.
     if method_name in ("ModelOptFp4LinearMethod", "ModelOptFp8LinearMethod"):
         # Humming stores packed int32 weights + humming_metas + locks.
-        if hasattr(lm_head, "humming_metas"):
+        humming_meta = (getattr(lm_head, "humming_metas", None) or {}).get("")
+        if humming_meta is not None:
             required_attrs = (
                 "weight_scale",
                 "locks",
                 "input_size_per_partition",
                 "output_size_per_partition",
             )
-            if lm_head.humming_metas[""].input_quant_mode.has_tensor_scale:
+            if humming_meta.input_quant_mode.has_tensor_scale:
                 required_attrs = required_attrs + ("input_scale",)
             return lm_head.weight.dtype == torch.int32 and _has_lm_head_runtime_attrs(
                 lm_head, required_attrs

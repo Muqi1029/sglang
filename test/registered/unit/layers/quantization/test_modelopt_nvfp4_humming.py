@@ -1,5 +1,6 @@
 """Check architecture dispatch and W4A8/W4A16 numerics against FP32 GEMM."""
 
+import importlib.util
 import unittest
 from unittest.mock import patch
 
@@ -19,12 +20,16 @@ from sglang.srt.layers.quantization.nvfp4_humming import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+
+_HAS_HUMMING = importlib.util.find_spec("humming") is not None
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0),
-    "Humming requires SM80+",
+    _HAS_HUMMING
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() >= (8, 0),
+    "Humming requires humming-kernels and SM80+",
 )
 class TestModelOptNvfp4Humming(CustomTestCase):
     def test_moe_expert_projection_scales_routing_and_graph(self):

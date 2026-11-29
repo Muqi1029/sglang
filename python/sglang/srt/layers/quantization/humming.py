@@ -191,7 +191,11 @@ def _adapt_nvfp4_without_block_scaled_mma(
     if not (is_cuda() and weight is not None and weight.is_cuda):
         return weight_schema, input_schema, weight_tensors, input_tensors
 
-    capability = get_device_capability()
+    capability = (
+        get_device_capability(torch.cuda.current_device())
+        if torch.cuda.is_available()
+        else get_device_capability()
+    )
     is_nvfp4_group16 = (
         getattr(weight_schema, "b_dtype", None) == DataType.from_str("float4e2m1")
         and getattr(weight_schema, "weight_scale_group_size", None) == 16

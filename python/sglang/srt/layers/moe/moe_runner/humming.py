@@ -443,7 +443,14 @@ class HummingRunnerCore(MoeRunnerCore):
         return getattr(weight_schema, "hadamard_block_size", 0) or 0
 
     def _can_fuse_silu_and_mul_w2(self) -> bool:
-        if self.activation != "silu" or self.swiglu_limit is not None:
+        if (
+            self.activation != "silu"
+            or not getattr(self.config, "is_gated", True)
+            or self.swiglu_limit is not None
+            or getattr(self.config, "gemm1_alpha", None) is not None
+            or getattr(self.config, "gemm1_beta", None) is not None
+            or getattr(self.config, "silu_mul_keep_fp32", False)
+        ):
             return False
         if self._get_hadamard_block_size("w2") > 1:
             return False

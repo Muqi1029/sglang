@@ -1,53 +1,48 @@
 """Unit coverage for the Humming FP8 backend and MoE SiLU+FP8 fusion."""
 
+import importlib.util
 import unittest
 from unittest.mock import patch
 
-import pytest
 import torch
 
-pytest.importorskip("humming")
-
-from humming import dtypes  # noqa: E402
-from humming.config import GemmType  # noqa: E402
-
-from sglang.srt.layers.linear import MergedColumnParallelLinear  # noqa: E402
-from sglang.srt.layers.logits_processor import (  # noqa: E402
-    should_apply_lm_head_quant_method,
-)
-from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE  # noqa: E402
-from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig  # noqa: E402
-from sglang.srt.layers.moe.moe_runner.humming import (  # noqa: E402
+from sglang.srt.layers.linear import MergedColumnParallelLinear
+from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.moe_runner.humming import (
     HummingMoeQuantInfo,
     HummingRunnerCore,
     HummingRunnerInput,
 )
-from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend  # noqa: E402
-from sglang.srt.layers.quantization import nvfp4_humming  # noqa: E402
-from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend  # noqa: E402
-from sglang.srt.layers.quantization.fp8_utils import (  # noqa: E402
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.quantization import nvfp4_humming
+from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
+from sglang.srt.layers.quantization.fp8_utils import (
     Fp8GemmRunnerBackend,
     dispatch_w8a8_block_fp8_linear,
 )
-from sglang.srt.layers.quantization.modelopt_quant import (  # noqa: E402
+from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp8Config,
     ModelOptFp8LinearMethod,
 )
-from sglang.srt.layers.quantization.nvfp4_humming import (  # noqa: E402
+from sglang.srt.layers.quantization.nvfp4_humming import (
     prepare_fp8_layer_for_humming,
     prepare_moe_nvfp4_layer_for_humming,
 )
-from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead  # noqa: E402
-from sglang.srt.runtime_context import (  # noqa: E402
+from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+from sglang.srt.runtime_context import (
     get_context,
     get_flags,
     get_parallel,
 )
-from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
-from sglang.test.test_utils import CustomTestCase  # noqa: E402
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+
+_HAS_HUMMING = importlib.util.find_spec("humming") is not None
 
 
 def _fill_nvfp4_linear(layer: torch.nn.Module) -> None:
@@ -70,8 +65,10 @@ def _fill_nvfp4_linear(layer: torch.nn.Module) -> None:
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9),
-    "Humming FP8 / W4A8 SM89+ optimizations require SM89+",
+    _HAS_HUMMING
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() >= (8, 9),
+    "Humming FP8 / W4A8 SM89+ optimizations require humming-kernels and SM89+",
 )
 class TestHummingFp8AndFusion(CustomTestCase):
     def test_fp8_humming_backend_static_channel_dynamic_and_lm_head(self):
@@ -193,6 +190,8 @@ class TestHummingFp8AndFusion(CustomTestCase):
             torch.testing.assert_close(chunked[name], expected[name], rtol=0, atol=0)
 
     def test_nvfp4_lm_head_excluded_from_f16_accum(self):
+        from humming import dtypes
+
         fp4_cfg = ModelOptFp4Config(
             is_checkpoint_nvfp4_serialized=True,
             group_size=16,
@@ -224,6 +223,9 @@ class TestHummingFp8AndFusion(CustomTestCase):
             self.assertEqual(logits.shape, (6, 512))
 
     def test_moe_runner_silu_fp8_fusion_non_aliasing_and_f16_accum(self):
+        from humming import dtypes
+        from humming.config import GemmType
+
         torch.manual_seed(11)
         experts, hidden, intermediate = 4, 256, 256
         config = MoeRunnerConfig(
