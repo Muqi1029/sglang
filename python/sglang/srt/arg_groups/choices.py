@@ -245,6 +245,7 @@ FP8_GEMM_RUNNER_BACKEND_CHOICES = [
     "aiter",
     "halops",
     "xpu_scaled_mm",
+    "humming",
 ]
 
 FP4_GEMM_RUNNER_BACKEND_CHOICES = [
@@ -254,6 +255,7 @@ FP4_GEMM_RUNNER_BACKEND_CHOICES = [
     "flashinfer_cutlass",
     "flashinfer_trtllm",
     "marlin",
+    "humming",
 ]
 
 RADIX_EVICTION_POLICY_CHOICES = [

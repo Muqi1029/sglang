@@ -464,6 +464,7 @@ class Fp8GemmRunnerBackend(Enum):
     AITER = "aiter"
     HALOPS = "halops"
     XPU_SCALED_MM = "xpu_scaled_mm"
+    HUMMING = "humming"
 
     def is_auto(self) -> bool:
         return self == Fp8GemmRunnerBackend.AUTO
@@ -497,6 +498,9 @@ class Fp8GemmRunnerBackend(Enum):
 
     def is_xpu_scaled_mm(self) -> bool:
         return self == Fp8GemmRunnerBackend.XPU_SCALED_MM
+
+    def is_humming(self) -> bool:
+        return self == Fp8GemmRunnerBackend.HUMMING
 
 
 class Mxfp8DenseGemmBackend(Enum):
@@ -798,6 +802,12 @@ def dispatch_w8a8_block_fp8_linear(
     2. Auto-detection based on hardware capabilities
     """
     backend = get_fp8_gemm_runner_backend()
+    if backend.is_humming():
+        # Humming serves per-tensor/per-channel ModelOpt FP8 only.
+        print_warning_once(
+            "--fp8-gemm-backend=humming does not cover block FP8; using auto."
+        )
+        backend = Fp8GemmRunnerBackend.AUTO
     # Native block32 DeepGEMM is the default on SM90. SM100 DeepGEMM casts the
     # weight scales to UE8M0, so it takes only UE8M0 checkpoints, on request.
     if (

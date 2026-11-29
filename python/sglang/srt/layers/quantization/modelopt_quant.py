@@ -49,6 +49,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     can_auto_enable_marlin_fp8,
     cutlass_fp8_supported,
     flashinfer_per_tensor_fp8_supported,
+    get_fp8_gemm_runner_backend,
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.marlin_utils_fp4 import (
@@ -58,6 +59,14 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import (
 )
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     prepare_fp8_layer_for_marlin,
+)
+from sglang.srt.layers.quantization.nvfp4_humming import (
+    apply_humming_linear,
+    humming_fp8_supported,
+    nvfp4_humming_quant_mode,
+    prepare_fp8_layer_for_humming,
+    prepare_moe_nvfp4_layer_for_humming,
+    prepare_nvfp4_layer_for_humming,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import (
@@ -536,16 +545,35 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
     def __init__(self, quant_config: ModelOptFp8Config):
         super().__init__()
         self.quant_config = quant_config
+        self.use_humming = get_fp8_gemm_runner_backend().is_humming()
+        if self.use_humming and not quant_config.is_checkpoint_fp8_serialized:
+            logger.warning_once(
+                "--fp8-gemm-backend=humming requires a serialized FP8 checkpoint; "
+                "using the default FP8 kernels."
+            )
+            self.use_humming = False
+        elif self.use_humming and not humming_fp8_supported():
+            logger.warning_once(
+                "--fp8-gemm-backend=humming needs CUDA SM89+; using the default "
+                "FP8 kernels."
+            )
+            self.use_humming = False
         self.cutlass_fp8_supported = cutlass_fp8_supported()
-        self.enable_flashinfer_bmm = flashinfer_per_tensor_fp8_supported()
+        self.enable_flashinfer_bmm = (
+            False if self.use_humming else flashinfer_per_tensor_fp8_supported()
+        )
         self.use_marlin = False
-        if is_cuda():
+        if not self.use_humming and is_cuda():
             self.use_marlin = (
                 envs.SGLANG_FORCE_FP8_MARLIN.get() or can_auto_enable_marlin_fp8()
             )
         # The SM12x facade selects the best qualified small-M FP8 kernel.
         cuda_capability = torch.cuda.get_device_capability() if is_cuda() else None
-        self.use_sm120_fp8 = cuda_capability is not None and cuda_capability[0] == 12
+        self.use_sm120_fp8 = (
+            not self.use_humming
+            and cuda_capability is not None
+            and cuda_capability[0] == 12
+        )
 
     def create_weights(
         self,
@@ -606,6 +634,27 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Requantizes weights after loading using the maximum scale."""
+        if self.use_humming:
+            # Humming takes per-channel scales, so fused projections keep their
+            # checkpoint weights instead of being requantized to the max scale.
+            weight_scale = layer.weight_scale.data.reshape(-1)
+            if weight_scale.numel() == 1 or torch.all(weight_scale == weight_scale[0]):
+                weight_scale = weight_scale[:1]
+            elif weight_scale.numel() == len(layer.logical_widths):
+                weight_scale = convert_to_channelwise(
+                    weight_scale, layer.logical_widths
+                )
+            layer.weight_scale = Parameter(weight_scale, requires_grad=False)
+            raw_input_scale = getattr(layer, "input_scale", None)
+            if raw_input_scale is not None:
+                max_input_scale = raw_input_scale.data.max()
+                if max_input_scale.item() > 0:
+                    layer.input_scale = Parameter(max_input_scale, requires_grad=False)
+                else:
+                    # Placeholder from create_weights was never loaded; use dynamic FP8.
+                    del layer.input_scale
+            prepare_fp8_layer_for_humming(layer)
+            return
         max_w_scale, quantized_weight = requantize_with_max_scale(
             layer.weight, layer.weight_scale, layer.logical_widths
         )
@@ -638,6 +687,8 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Applies FP8 linear transformation."""
+        if self.use_humming:
+            return apply_humming_linear(layer, x, bias)
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(
                 input=x,
@@ -1093,6 +1144,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             if quant_algo == "NVFP4":
                 return ModelOptFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
+                if get_fp4_gemm_runner_backend().is_humming():
+                    return ModelOptFp4LinearMethod(self.nvfp4a16_config)
                 return ModelOptNvFp4A16LinearMethod(self.nvfp4a16_config)
             return UnquantizedLinearMethod()
 
@@ -1750,7 +1803,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             prefix,
             Linear=(
                 ModelOptNvFp4A16LinearMethod
-                if self.is_w4a16
+                if self.is_w4a16 and not get_fp4_gemm_runner_backend().is_humming()
                 else ModelOptFp4LinearMethod
             ),
             Moe=ModelOptNvFp4FusedMoEMethod,
@@ -1813,14 +1866,16 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
 
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
-        self.quant_mode = (
-            "w4a16"
-            if (
-                envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
-                and get_fp4_gemm_runner_backend().is_flashinfer_cutedsl()
-            )
-            else "w4a4"
-        )
+        backend = get_fp4_gemm_runner_backend()
+        if backend.is_humming():
+            self.quant_mode = nvfp4_humming_quant_mode()
+        elif (
+            envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+            and backend.is_flashinfer_cutedsl()
+        ):
+            self.quant_mode = "w4a16"
+        else:
+            self.quant_mode = "w4a4"
 
     def create_weights(
         self,
@@ -1913,6 +1968,12 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
         layer.register_parameter("weight_scale", weight_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if get_fp4_gemm_runner_backend().is_humming():
+            # ParallelLMHead retains the parent mixed-precision config; use
+            # the NVFP4 config selected for this method instead.
+            prepare_nvfp4_layer_for_humming(layer, self.quant_config.group_size)
+            return
+
         input_scale_2 = layer.input_scale.max().to(torch.float32)
         weight_scale_2 = layer.weight_scale_2.max().to(torch.float32)
 
@@ -1960,7 +2021,7 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
         if not get_platform().is_blackwell:
             raise ValueError(
                 "ModelOpt NVFP4 native dense GEMM backends require SM100+. "
-                "Use --fp4-gemm-backend marlin on SM80-SM90."
+                "Use --fp4-gemm-backend marlin on SM80-SM90 or humming on SM80+."
             )
 
         if get_fp4_gemm_runner_backend().is_flashinfer_trtllm():
@@ -2108,7 +2169,13 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if get_fp4_gemm_runner_backend().is_marlin():
+        backend = get_fp4_gemm_runner_backend()
+        if backend.is_humming():
+            if self.quant_config.is_awq:
+                x = x * layer.pre_quant_scale
+            return apply_humming_linear(layer, x, bias)
+
+        if backend.is_marlin():
             return apply_fp4_marlin_linear(
                 input=x,
                 weight=layer.weight,
@@ -2402,6 +2469,8 @@ def _keeps_w4a16_activations(backend: MoeRunnerBackend) -> bool:
     """Whether ``backend`` keeps W4A16 NVFP4 MoE layers' 16-bit activations."""
     if backend.is_marlin() or backend.is_lora_marlin():
         return True
+    if backend.is_humming():
+        return not humming_fp8_supported()
     if not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
         return False
     # The CuTe DSL masked GEMM behind DeepEP has no W4A16 path.
@@ -2462,22 +2531,29 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 "NVFP4 MoE LoRA requires --moe-runner-backend lora_marlin."
             )
         capability = _worker_device_capability() if is_cuda() else None
+        is_humming_selected = moe_runner_backend.is_humming() or (
+            moe_runner_backend.is_auto() and get_fp4_gemm_runner_backend().is_humming()
+        )
         if capability is not None and (
             moe_runner_backend.is_auto() or moe_runner_backend.is_lora()
         ):
-            use_marlin_fallback = (8, 0) <= capability < (10, 0)
+            supports_non_blackwell = (8, 0) <= capability < (10, 0) or (
+                is_humming_selected and capability >= (8, 0)
+            )
         else:
-            use_marlin_fallback = moe_runner_backend.is_marlin()
+            supports_non_blackwell = moe_runner_backend.is_marlin() or (
+                is_humming_selected and capability is not None and capability >= (8, 0)
+            )
         is_blackwell = (
             get_platform().is_blackwell
             if capability is None
             else _worker_is_blackwell(capability)
         )
-        if not is_blackwell and not use_marlin_fallback:
+        if not is_blackwell and not supports_non_blackwell:
             raise ValueError(
                 "Current platform does not support NVFP4"
-                " quantization with the selected MoE backend. Please use "
-                "Blackwell and above, or use moe_runner_backend=marlin on SM80+."
+                " quantization with the selected MoE backend. Use Blackwell+, "
+                "moe_runner_backend=marlin or humming on SM80+."
             )
         # Weight prep and the runner both follow this one resolution of auto.
         self._moe_runner_backend = self._resolve_moe_runner_backend(moe_runner_backend)
@@ -2503,36 +2579,46 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         self, moe_runner_backend: MoeRunnerBackend
     ) -> MoeRunnerBackend:
         """The explicit backend, or what ``auto`` means on this worker's GPU for
-        W4A4 and W4A16 layers alike: Marlin on SM80 to SM99, TRT-LLM on
-        SM100-family GPUs and FlashInfer CUTLASS on SM11x and SM12x.
-        Layers that an unrequested CUTLASS cannot run yet stop at load."""
+        W4A4 and W4A16 layers alike: Humming when ``--fp4-gemm-backend humming``
+        is set, Marlin on SM80 to SM99, TRT-LLM on SM100-family GPUs and
+        FlashInfer CUTLASS on SM11x and SM12x. Layers that an unrequested
+        CUTLASS cannot run yet stop at load."""
         backend = moe_runner_backend
         if backend.is_auto():
-            capability = _worker_device_capability() if is_cuda() else (0, 0)
-            backend = MoeRunnerBackend.FLASHINFER_TRTLLM
-            if (8, 0) <= capability < (10, 0):
-                backend = MoeRunnerBackend.MARLIN
-            elif capability[0] in (11, 12):
-                parallel = get_parallel()
-                ep, tp = parallel.moe_ep_size, parallel.tp_size
-                # moe_hook.py asserts the same for an explicit flashinfer_cutlass.
-                if ep not in (1, tp):
-                    raise ValueError(
-                        f"Under auto, NVFP4 MoE layers on SM{capability[0]}"
-                        f"{capability[1]} run on flashinfer_cutlass, which needs an "
-                        f"expert parallel size of 1 or {tp} (the tensor parallel "
-                        f"size), not {ep}. Pass --moe-runner-backend marlin, and "
-                        "--speculative-moe-runner-backend marlin too if it was passed."
-                    )
-                backend = MoeRunnerBackend.FLASHINFER_CUTLASS
+            if get_fp4_gemm_runner_backend().is_humming():
+                backend = MoeRunnerBackend.HUMMING
+            else:
+                capability = _worker_device_capability() if is_cuda() else (0, 0)
+                backend = MoeRunnerBackend.FLASHINFER_TRTLLM
+                if (8, 0) <= capability < (10, 0):
+                    backend = MoeRunnerBackend.MARLIN
+                elif capability[0] in (11, 12):
+                    parallel = get_parallel()
+                    ep, tp = parallel.moe_ep_size, parallel.tp_size
+                    # moe_hook.py asserts the same for an explicit flashinfer_cutlass.
+                    if ep not in (1, tp):
+                        raise ValueError(
+                            f"Under auto, NVFP4 MoE layers on SM{capability[0]}"
+                            f"{capability[1]} run on flashinfer_cutlass, which needs an "
+                            f"expert parallel size of 1 or {tp} (the tensor parallel "
+                            f"size), not {ep}. Pass --moe-runner-backend marlin, and "
+                            "--speculative-moe-runner-backend marlin too if it was passed."
+                        )
+                    backend = MoeRunnerBackend.FLASHINFER_CUTLASS
             logger.info_once(f"ModelOpt NVFP4 MoE: auto uses {backend.value}")
         if self.quant_config.is_w4a16 and not _keeps_w4a16_activations(backend):
-            logger.warning_once(
-                f"The {backend.value} MoE runner quantizes the activations of "
-                "W4A16_NVFP4 MoE layers to FP4. marlin keeps them 16-bit, as do "
-                "flashinfer_cutedsl (no DeepEP) and MegaMoE on SM100-family GPUs "
-                "with SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1."
-            )
+            if backend.is_humming():
+                logger.warning_once(
+                    "The humming MoE runner quantizes the activations of "
+                    "W4A16_NVFP4 MoE layers to FP8 on SM89+."
+                )
+            else:
+                logger.warning_once(
+                    f"The {backend.value} MoE runner quantizes the activations of "
+                    "W4A16_NVFP4 MoE layers to FP4. marlin keeps them 16-bit, as do "
+                    "flashinfer_cutedsl (no DeepEP) and MegaMoE on SM100-family GPUs "
+                    "with SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1."
+                )
         return backend
 
     @property
@@ -2709,6 +2795,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             or moe_runner_backend.is_flashinfer_megamoe()
             or moe_runner_backend.is_marlin()
             or moe_runner_backend.is_lora_marlin()
+            or moe_runner_backend.is_humming()
         )
         if skip_swizzled_blockscales:
             layer.w13_blockscale_swizzled = None
@@ -2869,13 +2956,23 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
             layer._w13_deinterleaved = True
 
-        if get_moe_a2a_backend().is_megamoe():
-            self._build_mega_moe_weights(layer)
-            return
-
         # GEMM1 scale processing is deferred until the input scale is known;
         # see _compute_gemm1_alphas, which splits w13's gate/up weight scales.
         moe_runner_backend = self._moe_runner_backend
+        if get_moe_a2a_backend().is_megamoe():
+            if (
+                get_fp4_gemm_runner_backend().is_humming()
+                or moe_runner_backend.is_humming()
+            ):
+                raise ValueError("Humming does not support the MegaMoE NVFP4 path.")
+            self._build_mega_moe_weights(layer)
+            return
+
+        if moe_runner_backend.is_humming():
+            prepare_moe_nvfp4_layer_for_humming(
+                layer, group_size=self.quant_config.group_size
+            )
+            return
         if moe_runner_backend.is_lora_marlin():
             moe_runner_backend = MoeRunnerBackend.MARLIN
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
@@ -3375,6 +3472,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         if moe_runner_backend.is_marlin():
             quant_info = self.get_marlin_quant_info(layer)
             return self.runner.run(dispatch_output, quant_info)
+
+        if moe_runner_backend.is_humming():
+            from sglang.srt.layers.moe.moe_runner.humming import HummingMoeQuantInfo
+
+            return self.runner.run(dispatch_output, HummingMoeQuantInfo(layer=layer))
 
         # FlashInfer TRTLLM FP4 path (routed shares the weight prep and the runner)
         if (
