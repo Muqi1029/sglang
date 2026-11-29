@@ -1,7 +1,7 @@
 """CPU unit tests for NVFP4 fused-MoE backend dispatch in ModelOptNvFp4FusedMoEMethod.apply.
 
-apply() picks the kernel path from the backend the method cached in
-create_moe_runner, not from the process-wide MoE runner backend, which
+apply() picks the kernel path from the backend the method resolved in
+__init__, not from the process-wide MoE runner backend, which
 speculative decoding changes after the weights were prepared. These tests pin
 that for the FlashInfer TRT-LLM path, which serves the regular and the routed
 TRT-LLM backend from one weight prep.
@@ -122,9 +122,13 @@ def _method_set_up_for(backend: MoeRunnerBackend) -> ModelOptNvFp4FusedMoEMethod
             return_value=SimpleNamespace(is_blackwell=True),
         ),
         mock.patch.object(modelopt_quant, "is_cuda", return_value=False),
+        # The backends here are passed explicitly.
+        mock.patch.object(
+            modelopt_quant, "is_moe_runner_backend_explicit", return_value=True
+        ),
     ):
         method = ModelOptNvFp4FusedMoEMethod(
-            SimpleNamespace(use_per_token_activation=False)
+            SimpleNamespace(use_per_token_activation=False, is_w4a16=False)
         )
         method.create_moe_runner(
             SimpleNamespace(),
@@ -171,24 +175,50 @@ class TestNvFp4MoeDispatch(CustomTestCase):
                     ),
                     mock.patch.object(modelopt_quant, "is_cuda", return_value=True),
                     mock.patch.object(
-                        modelopt_quant, "get_device_capability", return_value=capability
+                        modelopt_quant,
+                        "_worker_device_capability",
+                        return_value=capability,
                     ),
                     mock.patch.object(modelopt_quant, "MoeRunner", return_value=runner),
                 ):
                     method = ModelOptNvFp4FusedMoEMethod(
-                        SimpleNamespace(use_per_token_activation=False)
+                        SimpleNamespace(
+                            use_per_token_activation=False, is_w4a16=False
+                        )
                     )
                     method.create_moe_runner(SimpleNamespace(), config)
                     with get_flags().moe.override(
                         runner_backend=MoeRunnerBackend.MARLIN
                     ):
                         explicit = ModelOptNvFp4FusedMoEMethod(
-                            SimpleNamespace(use_per_token_activation=False)
+                            SimpleNamespace(
+                                use_per_token_activation=False, is_w4a16=False
+                            )
                         )
                         explicit.create_moe_runner(SimpleNamespace(), config)
                         self.assertIs(
                             explicit.get_moe_runner_backend(None),
                             MoeRunnerBackend.MARLIN,
+                        )
+                    with (
+                        mock.patch.object(
+                            fp4_utils,
+                            "FP4_GEMM_RUNNER_BACKEND",
+                            Fp4GemmRunnerBackend.AUTO,
+                        ),
+                        get_flags().moe.override(
+                            runner_backend=MoeRunnerBackend.HUMMING
+                        ),
+                    ):
+                        explicit_humming = ModelOptNvFp4FusedMoEMethod(
+                            SimpleNamespace(
+                                use_per_token_activation=False, is_w4a16=False
+                            )
+                        )
+                        explicit_humming.create_moe_runner(SimpleNamespace(), config)
+                        self.assertIs(
+                            explicit_humming.get_moe_runner_backend(None),
+                            MoeRunnerBackend.HUMMING,
                         )
 
                 self.assertIs(method.runner, runner)
@@ -214,6 +244,44 @@ class TestNvFp4MoeDispatch(CustomTestCase):
                 self.assertIs(seen_dispatch, dispatch_output)
                 self.assertEqual(type(quant_info).__name__, "HummingMoeQuantInfo")
                 self.assertIs(quant_info.layer, layer)
+
+    def test_humming_w4a16_warns_only_on_sm89_plus(self):
+        for capability, fp8_supported in (((8, 0), False), ((8, 9), True)):
+            with (
+                self.subTest(capability=capability),
+                get_flags().moe.override(
+                    runner_backend=MoeRunnerBackend.HUMMING,
+                    a2a_backend=MoeA2ABackend.NONE,
+                ),
+                mock.patch.object(
+                    modelopt_quant,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_blackwell=False),
+                ),
+                mock.patch.object(modelopt_quant, "is_cuda", return_value=True),
+                mock.patch.object(
+                    modelopt_quant,
+                    "_worker_device_capability",
+                    return_value=capability,
+                ),
+                mock.patch.object(
+                    modelopt_quant,
+                    "humming_fp8_supported",
+                    return_value=fp8_supported,
+                ),
+                mock.patch.object(modelopt_quant.logger, "warning_once") as warn,
+            ):
+                method = ModelOptNvFp4FusedMoEMethod(
+                    SimpleNamespace(use_per_token_activation=False, is_w4a16=True)
+                )
+                self.assertIs(
+                    method.get_moe_runner_backend(None), MoeRunnerBackend.HUMMING
+                )
+                if fp8_supported:
+                    warn.assert_called_once()
+                    self.assertIn("to FP8", warn.call_args.args[0])
+                else:
+                    warn.assert_not_called()
 
     def test_routed_trtllm_takes_the_trtllm_path(self):
         for backend in (
@@ -242,6 +310,55 @@ class TestNvFp4MoeDispatch(CustomTestCase):
                 self.assertEqual(
                     quant_info.intermediate_size_per_partition, INTERMEDIATE
                 )
+
+    def test_cutlass_takes_router_weights_on_input(self):
+        """Llama 4 applies its top-1 router weight to the MoE input. The FlashInfer
+        CUTLASS runner pre-scales the hidden states for that (#35504; it still
+        rejects activations quantized before dispatch), so apply() must hand
+        such a layer to the runner rather than reject it."""
+        method = _method_set_up_for(MoeRunnerBackend.FLASHINFER_CUTLASS)
+        method.moe_runner_config.apply_router_weight_on_input = True
+        layer = _trtllm_prepared_layer()
+        layer._cutlass_swiglu_params = (None, None, None)
+        layer.w13_blockscale_swizzled = layer.w13_weight_scale
+        layer.w2_blockscale_swizzled = layer.w2_weight_scale
+        layer.w2_input_scale_quant = torch.tensor(2.0, dtype=torch.float32)
+        dispatch_output = object()
+
+        with _live_backend(MoeRunnerBackend.AUTO):
+            out = method.apply(layer, dispatch_output)
+
+        self.assertEqual(out, "combine-input")
+        ((seen_dispatch, quant_info),) = method.runner.calls
+        self.assertIs(seen_dispatch, dispatch_output)
+        self.assertEqual(quant_info.quant_type, "fp4")
+
+    def test_cutlass_prescales_top1_router_weights(self):
+        """Llama 4's router weight belongs on the MoE input. The CUTLASS runner
+        scales each token's hidden states by its top-1 weight and passes unit
+        final scales, so the weight is applied once and before the experts."""
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            _prescale_router_weight_on_input,
+        )
+
+        hidden = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
+        weights = torch.tensor([[0.5], [2.0], [0.25]], dtype=torch.float32)
+        ids = torch.tensor([[1], [0], [3]], dtype=torch.int32)
+        dispatch_output = StandardDispatchOutput(
+            hidden_states=hidden,
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(weights, ids, torch.zeros(3, NUM_EXPERTS)),
+        )
+        config = SimpleNamespace(apply_router_weight_on_input=True)
+
+        out = _prescale_router_weight_on_input(dispatch_output, config)
+
+        torch.testing.assert_close(out.hidden_states, hidden * weights.to(hidden.dtype))
+        self.assertEqual(out.topk_output.topk_weights.dtype, torch.float32)
+        torch.testing.assert_close(
+            out.topk_output.topk_weights, torch.ones_like(weights)
+        )
+        self.assertIs(out.topk_output.topk_ids, ids)
 
     def test_dispatch_follows_the_backend_the_runner_was_created_for(self):
         method = _method_set_up_for(MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED)
@@ -338,7 +455,7 @@ class TestNvFp4MoeDispatch(CustomTestCase):
             gemm1_clamp_limit=None,
             activation_type=None,
         )
-        bf16_info = SimpleNamespace(
+        bf16_info = kernels.FlashInferTrtllmBf16MoeQuantInfo(
             gemm1_weights=common["w13_weight"],
             gemm2_weights=common["w2_weight"],
             global_num_experts=4,
