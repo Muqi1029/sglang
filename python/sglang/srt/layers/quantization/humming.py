@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import logging
 import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, List
@@ -49,6 +50,8 @@ BaseInputSchema = None
 BaseWeightSchema = None
 HummingInputSchema = None
 HummingWeightSchema = None
+
+logger = logging.getLogger(__name__)
 
 
 def _lazy_import_humming():
@@ -162,7 +165,131 @@ def _convert_humming_tensors(
                 )
         input_schema = force_input_schema
 
+    weight_schema, input_schema, weight_tensors, input_tensors = (
+        _adapt_nvfp4_without_block_scaled_mma(
+            weight_schema, input_schema, weight_tensors, input_tensors, param_dtype
+        )
+    )
     return weight_schema, input_schema, weight_tensors | input_tensors
+
+
+_REQUANT_CHUNK_N = 16384
+
+
+def requant_humming_tensors_chunked(
+    schema, tensors: dict[str, torch.Tensor], target_schema, param_dtype
+) -> dict[str, torch.Tensor]:
+    """Run schema.requant_tensors in N chunks to bound FP32 dequant temporaries."""
+    shape_n = tensors["weight"].shape[-2]
+
+    def rows(t: torch.Tensor, start: int, end: int) -> torch.Tensor:
+        if t.ndim >= 2 and t.shape[-2] == shape_n:
+            return t[..., start:end, :]
+        if t.ndim >= 1 and t.shape[-1] == shape_n:  # per-channel secondary scale
+            return t[..., start:end]
+        return t  # per-tensor scale
+
+    chunks = [
+        schema.requant_tensors(
+            {k: rows(v, start, start + _REQUANT_CHUNK_N) for k, v in tensors.items()},
+            target_schema,
+            param_dtype,
+        )
+        for start in range(0, shape_n, _REQUANT_CHUNK_N)
+    ]
+    if len(chunks) == 1:
+        return chunks[0]
+    return {k: torch.cat([c[k] for c in chunks], dim=-2) for k in chunks[0]}
+
+
+def _adapt_nvfp4_without_block_scaled_mma(
+    weight_schema,
+    input_schema,
+    weight_tensors,
+    input_tensors,
+    param_dtype,
+):
+    """Adapt NVFP4 and FP8 schemas on SM80-SM90 GPUs (including A30 and L40)."""
+    from sglang.srt.utils.device import get_device_capability, is_cuda
+
+    _lazy_import_humming()
+    weight = weight_tensors.get("weight")
+    if not (is_cuda() and weight is not None and weight.is_cuda):
+        return weight_schema, input_schema, weight_tensors, input_tensors
+
+    capability = (
+        get_device_capability(torch.cuda.current_device())
+        if torch.cuda.is_available()
+        else get_device_capability()
+    )
+    a_dtype = getattr(input_schema, "a_dtype", None)
+    is_nvfp4_group16 = (
+        getattr(weight_schema, "b_dtype", None) == DataType.from_str("float4e2m1")
+        and getattr(weight_schema, "weight_scale_group_size", None) == 16
+    )
+    if not is_nvfp4_group16:
+        is_fp8_input = a_dtype in (
+            DataType.from_str("float8e4m3"),
+            DataType.from_str("float8e5m2"),
+        )
+        if is_fp8_input and (8, 0) <= capability < (8, 9):
+            logger.warning_once(
+                "Ampere GPUs (SM80-SM87) lack FP8 Tensor Cores; Humming runs "
+                "FP8-calibrated layers with BF16/FP16 activations (W8A16/W4A16)."
+            )
+            return weight_schema, HummingInputSchema(), weight_tensors, {}
+        return weight_schema, input_schema, weight_tensors, input_tensors
+
+    if capability >= (10, 0) or capability < (8, 0):
+        return weight_schema, input_schema, weight_tensors, input_tensors
+
+    if capability >= (8, 9):
+        # SM89/SM90 support group-16 NVFP4 W4A16 directly; only W4A4 (FP4
+        # activations) lacks Tensor Cores and must requantize to group-32 W4A8.
+        if a_dtype != DataType.from_str("float4e2m1"):
+            return weight_schema, input_schema, weight_tensors, input_tensors
+        target_weight = HummingWeightSchema(
+            b_dtype="float4e2m1",
+            weight_scale_group_size=32,
+            weight_scale_type="group",
+            weight_scale_2_type="none",
+        )
+        bias = weight_tensors.get("bias")
+        req_tensors = {k: v for k, v in weight_tensors.items() if k != "bias"}
+        weight_tensors = requant_humming_tensors_chunked(
+            weight_schema, req_tensors, target_weight, param_dtype
+        )
+        if bias is not None:
+            weight_tensors["bias"] = bias
+        logger.warning_once(
+            "Humming NVFP4 on SM89+ requantizes group-16 checkpoint weights to "
+            "group-32 and uses dynamic FP8 activations. This introduces "
+            "additional quantization error."
+        )
+        return (
+            target_weight,
+            HummingInputSchema(a_dtype="float8e4m3"),
+            weight_tensors,
+            {},
+        )
+
+    # SM80-SM87 (Ampere): fold secondary scales into 16-bit group scales for W4A16.
+    weight_tensors = dict(weight_tensors)
+    scale_2 = weight_tensors.pop("weight_scale_2", None)
+    weight_scale = weight_tensors["weight_scale"].float()
+    if scale_2 is not None:
+        scale_2 = scale_2.float()
+        while scale_2.ndim < weight_scale.ndim:
+            scale_2 = scale_2.unsqueeze(-1)
+        weight_scale = weight_scale * scale_2
+    weight_tensors["weight_scale"] = weight_scale.to(param_dtype)
+    target_weight = HummingWeightSchema(
+        b_dtype="float4e2m1",
+        weight_scale_group_size=16,
+        weight_scale_type="group",
+        weight_scale_2_type="none",
+    )
+    return target_weight, HummingInputSchema(), weight_tensors, {}
 
 
 def _replace_humming_parameters(layer, tensors, sublayer_name=""):
@@ -379,7 +506,7 @@ class _W4AFp8CheckpointWeightSchema(_CheckpointWeightSchema):
 
 
 class _StackedBlockFp8CheckpointWeightSchema(_CheckpointWeightSchema):
-    def __init__(self, schema):
+    def __init__(self, schema, scale_name: str | None = None):
         self.schema = schema
         self.quant_method = schema.quant_method
         weight_block_size = tuple(schema.weight_block_size)
@@ -392,7 +519,20 @@ class _StackedBlockFp8CheckpointWeightSchema(_CheckpointWeightSchema):
                 f"got {schema.weight_block_size!r}."
             )
         self.weight_block_size = weight_block_size
-        self.weight_scale_key = schema.weight_scale_key
+        self.weight_scale_key = scale_name or schema.weight_scale_key
+
+    def process_loaded_weight(self, tensor: torch.Tensor, name: str) -> torch.Tensor:
+        if (
+            name == self.weight_scale_key
+            and tensor.ndim == 4
+            and tensor.shape[1] == 1
+            and tensor.shape[3] == 1
+        ):
+            tensor = tensor[:, 0, :, 0].contiguous()
+        canonical = (
+            self.schema.weight_scale_key if name == self.weight_scale_key else name
+        )
+        return self.schema.process_loaded_weight(tensor, canonical)
 
     def get_tensors_attrs(
         self,
@@ -411,6 +551,10 @@ class _StackedBlockFp8CheckpointWeightSchema(_CheckpointWeightSchema):
             has_bias=has_bias,
             stack_size=stack_size,
         )
+        if self.weight_scale_key != self.schema.weight_scale_key:
+            tensors_attrs[self.weight_scale_key] = tensors_attrs.pop(
+                self.schema.weight_scale_key
+            )
         block_n, block_k = self.weight_block_size
         scale_shape = (math.ceil(shape_n / block_n), math.ceil(shape_k / block_k))
         if num_experts:
@@ -447,8 +591,16 @@ class _StackedBlockFp8CheckpointWeightSchema(_CheckpointWeightSchema):
         param_dtype: torch.dtype,
         num_experts: int | None = None,
     ):
+        schema_tensors = tensors
+        if self.weight_scale_key != self.schema.weight_scale_key:
+            schema_tensors = {
+                k: v for k, v in tensors.items() if k != self.weight_scale_key
+            }
+            schema_tensors[self.schema.weight_scale_key] = tensors[
+                self.weight_scale_key
+            ]
         schema, output_tensors = self.schema.convert_humming(
-            tensors=tensors,
+            tensors=schema_tensors,
             shape_n_stacks=shape_n_stacks,
             shape_k_stacks=shape_k_stacks,
             param_dtype=param_dtype,
@@ -500,6 +652,145 @@ def _validate_block_fp8_partition_shape(
     )
 
 
+def _load_unaligned_block_scale_shard(
+    layer, param, loaded_weight, shard_id, block_n: int
+) -> None:
+    """Load one fused-projection shard of block-FP8 scales.
+
+    A shard whose size is not a multiple of block_n (e.g. small K/V projections)
+    owns ceil(size / block_n) scale rows, which the default fused loaders miscount.
+    """
+    from sglang.srt.distributed.utils import get_group_rank_size
+
+    sizes = layer.output_partition_sizes
+    index = shard_id if isinstance(shard_id, int) else "qkv".index(shard_id)
+    size = sizes[index]
+    if getattr(layer, "use_presharded_weights", False):
+        rank = 0
+    elif shard_id in ("k", "v"):
+        kv_rank, _ = get_group_rank_size(layer.kv_tp_group)
+        rank = kv_rank // layer.num_kv_head_replicas
+    else:
+        rank, _ = get_group_rank_size(layer.tp_group)
+
+    # This rank owns checkpoint rows [start, start + size). A scale block that
+    # straddles two ranks cannot be expressed in the local block grid.
+    start = rank * size
+    first_block = start // block_n
+    if start % block_n and (start + size - 1) // block_n != first_block:
+        raise ValueError(
+            f"Block-FP8 shard {shard_id!r} (rows {start}..{start + size}) is not "
+            f"aligned to block size {block_n}; choose a different TP size."
+        )
+    rows = math.ceil(size / block_n)
+    offset = sum(math.ceil(s / block_n) for s in sizes[:index])
+    param.data[offset : offset + rows].copy_(
+        loaded_weight[first_block : first_block + rows]
+    )
+
+
+_MIXED_FUSED_PROJECTIONS = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+}
+
+
+def _find_mixed_layer_info(
+    quantized_layers: dict[str, Any], prefix: str, packed_mapping: dict
+) -> dict[str, Any] | None:
+    """Return the quantized_layers entry for a layer, or None if unquantized.
+
+    Fused projections (qkv_proj, gate_up_proj) resolve from their shards and
+    parent modules (e.g. MoE experts) from their children; all must agree.
+    """
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptMixedPrecisionConfig,
+    )
+
+    candidates = ModelOptMixedPrecisionConfig._quantized_layer_prefix_candidates
+    for c in candidates(prefix):
+        if isinstance(quantized_layers.get(c), dict):
+            return quantized_layers[c]
+
+    base, _, proj = prefix.rpartition(".")
+    shards = packed_mapping.get(proj) or _MIXED_FUSED_PROJECTIONS.get(proj)
+    infos = {}
+    if base and shards:
+        for c in candidates(base):
+            for shard in shards:
+                if isinstance(info := quantized_layers.get(f"{c}.{shard}"), dict):
+                    infos[shard] = info
+        if infos and len(infos) != len(shards):
+            raise ValueError(
+                f"Fused layer {prefix} quantizes only {sorted(infos)} of {list(shards)}."
+            )
+    if not infos:
+        infos = {
+            k: v
+            for c in candidates(prefix)
+            for k, v in quantized_layers.items()
+            if k.startswith(f"{c}.") and isinstance(v, dict)
+        }
+    if not infos:
+        return None
+
+    schemes = {
+        (str(v.get("quant_algo") or "").upper(), v.get("group_size"))
+        for v in infos.values()
+    }
+    if len(schemes) > 1:
+        raise ValueError(
+            f"Layer {prefix} mixes quantization schemes {schemes}; "
+            "all shards or experts must use the same one."
+        )
+    return next(iter(infos.values()))
+
+
+def _modelopt_mixed_layer_config(
+    config: dict[str, Any], prefix: str
+) -> dict[str, Any] | None:
+    """Resolve per-layer Humming checkpoint config for ModelOpt MIXED_PRECISION."""
+    quantized_layers = config.get("quantized_layers")
+    if (
+        config.get("quant_method") not in ("modelopt", "modelopt_mixed")
+        or str(config.get("quant_algo") or "").upper() != "MIXED_PRECISION"
+        or not isinstance(quantized_layers, dict)
+    ):
+        return config
+
+    info = _find_mixed_layer_info(
+        quantized_layers, prefix, config.get("packed_modules_mapping") or {}
+    )
+    if info is None:
+        return None
+
+    algo = str(info.get("quant_algo") or "").upper()
+    if algo == "FP8":
+        return {"quant_method": "fp8", "activation_scheme": "static"}
+    if algo in ("FP8_PB_WO", "FP8_BLOCK_SCALES"):
+        group_size = int(info.get("group_size") or 128)
+        return {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [group_size, group_size],
+            "checkpoint_scale_name": "weight_scale",
+        }
+    if algo in ("NVFP4", "W4A16_NVFP4"):
+        layer_config: dict[str, Any] = {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "is_w4a16": algo == "W4A16_NVFP4",
+        }
+        if info.get("group_size") is not None:
+            layer_config["group_size"] = info["group_size"]
+        return layer_config
+    if algo == "MXFP8":
+        return {"quant_method": "modelopt", "quant_algo": "MXFP8"}
+    raise ValueError(
+        f"Unsupported ModelOpt mixed quant_algo {algo!r} for layer {prefix}."
+    )
+
+
 def _build_checkpoint_weight_schema(layer_config: dict[str, Any]):
     quant_method = layer_config.get("quant_method")
     if quant_method is None:
@@ -511,7 +802,9 @@ def _build_checkpoint_weight_schema(layer_config: dict[str, Any]):
 
     schema = BaseWeightSchema.from_config(layer_config)
     if quant_method == "fp8" and getattr(schema, "weight_block_size", None):
-        return _StackedBlockFp8CheckpointWeightSchema(schema)
+        return _StackedBlockFp8CheckpointWeightSchema(
+            schema, scale_name=layer_config.get("checkpoint_scale_name")
+        )
     return schema
 
 
@@ -594,7 +887,7 @@ class HummingConfig(QuantizationConfig):
             elif entry in prefix:
                 return True
 
-        if "lm_head" in prefix:
+        if "lm_head" in prefix and not isinstance(config.get("quantized_layers"), dict):
             return True
 
         for regex in config.get("dynamic", {}):
@@ -607,6 +900,9 @@ class HummingConfig(QuantizationConfig):
 
     def get_layer_weight_schema(self, config: dict[str, Any], prefix: str):
         if self.is_layer_skipped(config, prefix):
+            return None
+        config = _modelopt_mixed_layer_config(config, prefix)
+        if config is None:
             return None
 
         if "config_groups" in config:
@@ -631,6 +927,9 @@ class HummingConfig(QuantizationConfig):
 
     def get_layer_input_schema(self, config: dict[str, Any], prefix: str):
         if self.is_layer_skipped(config, prefix):
+            return None
+        config = _modelopt_mixed_layer_config(config, prefix)
+        if config is None or config.get("is_w4a16"):
             return None
         if "config_groups" in config:
             group_config = compressed_tensors_get_config(config, "input_activations")
@@ -746,10 +1045,11 @@ class HummingConfig(QuantizationConfig):
     ) -> "QuantizeMethodBase | None":
         layer_type = "other"
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 
         if isinstance(layer, FusedMoE):
             layer_type = "moe"
-        elif isinstance(layer, LinearBase):
+        elif isinstance(layer, (LinearBase, ParallelLMHead)):
             layer_type = "linear"
 
         if (
@@ -769,7 +1069,8 @@ class HummingConfig(QuantizationConfig):
                 return UnquantizedFusedMoEMethod()
             elif isinstance(layer, LinearBase):
                 return UnquantizedLinearMethod()
-        elif isinstance(layer, LinearBase):
+            return None
+        elif isinstance(layer, (LinearBase, ParallelLMHead)):
             return HummingLinearMethod(quant_config)
         elif isinstance(layer, FusedMoE):
             return HummingMoEMethod(quant_config)
@@ -883,6 +1184,17 @@ class HummingLinearMethod(LinearMethodBase):
                 tensor=loaded_weight,
                 name=name,
             )
+            block_size = getattr(layer, "weight_block_size", None)
+            if (
+                shard_id is not None
+                and block_size
+                and name in ("weight_scale", "weight_scale_inv")
+                and any(s % block_size[0] != 0 for s in layer.output_partition_sizes)
+            ):
+                _load_unaligned_block_scale_shard(
+                    layer, param, loaded_weight, shard_id, block_size[0]
+                )
+                return None
             if shard_id is not None:
                 return weight_loader(param, loaded_weight, shard_id)
             return weight_loader(param, loaded_weight)
@@ -964,7 +1276,7 @@ class HummingLinearMethod(LinearMethodBase):
             param = prepare_param(tensor, name, extra_attrs)
             setattr(layer, name, param)
 
-        locks = torch.zeros(1024, dtype=torch.int32)
+        locks = torch.zeros(2048, dtype=torch.int32)
         layer.register_buffer("locks", locks)
 
         if not hasattr(layer, "weight"):
@@ -998,7 +1310,9 @@ class HummingLinearMethod(LinearMethodBase):
             input_schema=self.input_schema,
             pad_n_to_multiple=256,
             pad_k_to_multiple=128,
-            has_bias=layer.with_bias,
+            has_bias=getattr(
+                layer, "with_bias", getattr(layer, "bias", None) is not None
+            ),
             torch_dtype=layer.param_dtype,
             tensors=tensors,
         )
@@ -1169,7 +1483,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
                 param = prepare_moe_param(tensor, name, extra_attrs)
                 setattr(layer, f"{sublayer_name}_{name}", param)
 
-        locks = torch.zeros(1024, dtype=torch.int32)
+        locks = torch.zeros(2048, dtype=torch.int32)
         layer.register_buffer("locks", locks)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:

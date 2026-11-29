@@ -21,6 +21,7 @@ from sglang.srt.layers.quantization.humming import (  # noqa: E402
     HummingLinearMethod,
     HummingMoEMethod,
     _convert_humming_tensors,
+    _load_unaligned_block_scale_shard,
     _StackedBlockFp8CheckpointWeightSchema,
     _W4AFp8CheckpointWeightSchema,
 )
@@ -176,6 +177,30 @@ class TestStackedBlockFp8Schema(CustomTestCase):
             shape_n=96, shape_k=384, param_dtype=torch.bfloat16, num_experts=4
         )
         self.assertEqual(attrs["weight_scale_inv"]["shape"], (4, 1, 3))
+
+    def test_unaligned_block_scale_shards_follow_tp_rank(self):
+        # TP=2, rank 1: local q=256 rows (2 blocks), k=v=64 rows (inside block 0).
+        group = SimpleNamespace(rank_in_group=1, world_size=2)
+        layer = SimpleNamespace(
+            output_partition_sizes=[256, 64, 64],
+            tp_group=group,
+            kv_tp_group=group,
+            num_kv_head_replicas=1,
+        )
+        param = torch.zeros(4, 2)
+        q_scale = torch.arange(8.0).view(4, 2)
+        _load_unaligned_block_scale_shard(layer, param, q_scale, "q", 128)
+        _load_unaligned_block_scale_shard(layer, param, torch.ones(1, 2), "k", 128)
+        _load_unaligned_block_scale_shard(
+            layer, param, torch.full((1, 2), 2.0), "v", 128
+        )
+        torch.testing.assert_close(param[:2], q_scale[2:])
+        torch.testing.assert_close(param[2:], torch.tensor([[1.0, 1.0], [2.0, 2.0]]))
+
+        # Rank 1 of a 192-row shard starts mid-block and spans two blocks.
+        layer.output_partition_sizes = [192]
+        with self.assertRaises(ValueError):
+            _load_unaligned_block_scale_shard(layer, param, q_scale, 0, 128)
 
 
 class TestHummingSchemaConversion(CustomTestCase):
@@ -439,6 +464,268 @@ class TestHummingCheckpointConfig(CustomTestCase):
         )
         self.assertEqual(layer_config.weight_schema.quant_algo, "NVFP4")
         self.assertEqual(layer_config.input_schema.get_activation_bits(), 4)
+
+    def test_modelopt_mixed_precision_selects_per_layer_schema(self):
+        config = HummingConfig(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "ignore": ["lm_head", "model.embed_tokens"],
+                "config_groups": {
+                    "group_0": {
+                        "weights": {"num_bits": 8, "type": "float"},
+                        "targets": ["model.layers.0.self_attn.q_proj"],
+                    }
+                },
+                "quantized_layers": {
+                    "model.layers.0.self_attn.q_proj": {"quant_algo": "FP8"},
+                    "model.layers.0.self_attn.k_proj": {"quant_algo": "FP8"},
+                    "model.layers.0.self_attn.v_proj": {"quant_algo": "FP8"},
+                    "model.layers.0.mlp.gate_proj": {
+                        "quant_algo": "NVFP4",
+                        "group_size": 16,
+                    },
+                    "model.layers.0.mlp.up_proj": {
+                        "quant_algo": "NVFP4",
+                        "group_size": 16,
+                    },
+                    "model.layers.0.mlp.down_proj": {
+                        "quant_algo": "W4A16_NVFP4",
+                        "group_size": 16,
+                    },
+                },
+            }
+        )
+        attn = config.get_quant_config_for_layer(
+            "model.layers.0.self_attn.qkv_proj", "linear"
+        )
+        self.assertEqual(attn.weight_schema.quant_method, "fp8")
+        self.assertEqual(attn.input_schema.activation_scheme, "static")
+        mlp = config.get_quant_config_for_layer(
+            "model.layers.0.mlp.gate_up_proj", "linear"
+        )
+        self.assertEqual(mlp.weight_schema.quant_algo, "NVFP4")
+        self.assertEqual(mlp.input_schema.get_activation_bits(), 4)
+        down = config.get_quant_config_for_layer(
+            "model.layers.0.mlp.down_proj", "linear"
+        )
+        self.assertEqual(down.weight_schema.quant_algo, "NVFP4")
+        self.assertEqual(down.input_schema.get_activation_bits(), 16)
+
+        rewritten = HummingConfig(
+            {**config.full_config, "quant_method": "modelopt_mixed"}
+        )
+        rewritten_mlp = rewritten.get_quant_config_for_layer(
+            "model.layers.0.mlp.gate_up_proj", "linear"
+        )
+        self.assertEqual(rewritten_mlp.weight_schema.quant_algo, "NVFP4")
+
+        block = HummingConfig(
+            {
+                "quant_method": "modelopt_mixed",
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.self_attn.q_proj": {
+                        "quant_algo": "FP8_PB_WO",
+                        "group_size": 128,
+                    },
+                    "model.layers.0.self_attn.k_proj": {
+                        "quant_algo": "FP8_PB_WO",
+                        "group_size": 128,
+                    },
+                    "model.layers.0.self_attn.v_proj": {
+                        "quant_algo": "FP8_PB_WO",
+                        "group_size": 128,
+                    },
+                },
+            }
+        ).get_quant_config_for_layer("model.layers.0.self_attn.qkv_proj", "linear")
+        self.assertEqual(block.weight_schema.weight_block_size, (128, 128))
+        self.assertEqual(block.weight_schema.weight_scale_key, "weight_scale")
+        self.assertEqual(block.input_schema.activation_scheme, "dynamic")
+        squeezed = block.weight_schema.process_loaded_weight(
+            torch.ones(2, 1, 4, 1), "weight_scale"
+        )
+        self.assertEqual(squeezed.shape, (2, 4))
+
+        self.assertIsNone(
+            config.get_quant_config_for_layer("model.embed_tokens", "linear")
+        )
+        self.assertIsNone(config.get_quant_config_for_layer("lm_head", "linear"))
+        mixed_lm_head = HummingConfig(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "lm_head": {"quant_algo": "W4A16_NVFP4", "group_size": 16}
+                },
+            }
+        ).get_quant_config_for_layer("language_model.lm_head", "linear")
+        self.assertEqual(mixed_lm_head.weight_schema.quant_algo, "NVFP4")
+        self.assertEqual(mixed_lm_head.input_schema.get_activation_bits(), 16)
+
+        def mixed_config(quantized_layers):
+            return HummingConfig(
+                {
+                    "quant_method": "modelopt",
+                    "quant_algo": "MIXED_PRECISION",
+                    "quantized_layers": quantized_layers,
+                }
+            )
+
+        nvfp4 = {"quant_algo": "NVFP4", "group_size": 16}
+        for prefix, layers, error in (
+            (
+                "model.layers.0.mlp.gate_up_proj",
+                {
+                    "model.layers.0.mlp.gate_proj": nvfp4,
+                    "model.layers.0.mlp.up_proj": {"quant_algo": "FP8"},
+                },
+                "mixes quantization schemes",
+            ),
+            (
+                "model.layers.0.self_attn.qkv_proj",
+                {
+                    "model.layers.0.self_attn.q_proj": nvfp4,
+                    "model.layers.0.self_attn.k_proj": nvfp4,
+                },
+                "quantizes only",
+            ),
+            (
+                "model.layers.0.mlp.experts",
+                {
+                    "model.layers.0.mlp.experts.0.gate_proj": nvfp4,
+                    "model.layers.0.mlp.experts.1.gate_proj": {"quant_algo": "FP8"},
+                },
+                "mixes quantization schemes",
+            ),
+        ):
+            with self.subTest(prefix=prefix):
+                with self.assertRaisesRegex(ValueError, error):
+                    mixed_config(layers).get_quant_config_for_layer(prefix, "linear")
+
+    def test_humming_override_not_stolen_by_modelopt(self):
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp4Config,
+            ModelOptFp8Config,
+            ModelOptMixedPrecisionConfig,
+        )
+
+        # --quantization humming must not be overridden back to modelopt_*.
+        for cfg_cls, hf_cfg in (
+            (ModelOptFp8Config, {"quant_method": "modelopt_fp8"}),
+            (ModelOptFp4Config, {"quant_method": "modelopt_fp4"}),
+            (ModelOptMixedPrecisionConfig, {"quant_method": "modelopt_mixed"}),
+        ):
+            self.assertIsNone(cfg_cls.override_quantization_method(hf_cfg, "humming"))
+
+    def test_nvfp4_adaptation_preserves_non_nvfp4_four_bit_schemas(self):
+        from humming.schema import HummingInputSchema, HummingWeightSchema
+
+        from sglang.srt.layers.quantization import humming as humming_mod
+        from sglang.srt.layers.quantization.humming import (
+            _adapt_nvfp4_without_block_scaled_mma,
+        )
+
+        # W4AFP8 uint4 group-128 must NOT be requantized on SM89/SM90.
+        w4afp8_schema = HummingWeightSchema(
+            b_dtype="uint4", weight_scale_group_size=128
+        )
+        fp8_in = HummingInputSchema(
+            a_dtype="float8e4m3", input_quant_mode="static_tensor"
+        )
+        fake_weight = SimpleNamespace(is_cuda=True)
+        static_in = {"input_scale": torch.tensor([0.5])}
+        with (
+            patch("sglang.srt.utils.device.is_cuda", return_value=True),
+            patch("sglang.srt.utils.device.get_device_capability", return_value=(8, 9)),
+        ):
+            out_w, out_in, _, out_in_tensors = _adapt_nvfp4_without_block_scaled_mma(
+                w4afp8_schema,
+                fp8_in,
+                {"weight": fake_weight},
+                static_in,
+                torch.bfloat16,
+            )
+        self.assertIs(out_w, w4afp8_schema)
+        self.assertIs(out_in, fp8_in)
+        self.assertEqual(out_in_tensors, static_in)
+
+        # Group-16 NVFP4 W4A16 (16-bit activations) must NOT be lossily
+        # requantized on SM89/SM90 (preserves test_humming_linear on SM90).
+        nvfp4_w_schema = HummingWeightSchema(
+            b_dtype="float4e2m1",
+            bs_dtype="float8e4m3",
+            weight_scale_group_size=16,
+            weight_scale_2_type="tensor",
+        )
+        bf16_in = HummingInputSchema()
+        with (
+            patch("sglang.srt.utils.device.is_cuda", return_value=True),
+            patch("sglang.srt.utils.device.get_device_capability", return_value=(9, 0)),
+        ):
+            out_w90, out_in90, _, out_in90_tensors = (
+                _adapt_nvfp4_without_block_scaled_mma(
+                    nvfp4_w_schema,
+                    bf16_in,
+                    {"weight": fake_weight},
+                    {},
+                    torch.bfloat16,
+                )
+            )
+        self.assertIs(out_w90, nvfp4_w_schema)
+        self.assertIs(out_in90, bf16_in)
+        self.assertEqual(out_in90_tensors, {})
+
+        # Group-16 NVFP4 W4A4 (FP4 activations) on SM89 adapts to group-32 W4A8.
+        fp4_in = HummingInputSchema(
+            a_dtype="float4e2m1", input_quant_mode="static_tensor_dynamic_group"
+        )
+        requant_stub = {"weight": fake_weight, "weight_scale": torch.ones(2, 2)}
+        with (
+            patch("sglang.srt.utils.device.is_cuda", return_value=True),
+            patch("sglang.srt.utils.device.get_device_capability", return_value=(8, 9)),
+            patch.object(
+                humming_mod,
+                "requant_humming_tensors_chunked",
+                return_value=requant_stub,
+            ) as mock_requant,
+        ):
+            out_w89, out_in89, out_wt89, out_in89_tensors = (
+                _adapt_nvfp4_without_block_scaled_mma(
+                    nvfp4_w_schema,
+                    fp4_in,
+                    {"weight": fake_weight, "bias": torch.zeros(2)},
+                    {"input_scale_2": torch.tensor([1.0])},
+                    torch.bfloat16,
+                )
+            )
+        mock_requant.assert_called_once()
+        self.assertEqual(out_w89.weight_scale_group_size, 32)
+        self.assertEqual(out_in89.get_activation_bits(), 8)
+        self.assertIn("bias", out_wt89)
+        self.assertEqual(out_in89_tensors, {})
+
+        # On A30 (SM80), FP8 input schemas fall back to 16-bit activations (W8A16).
+        fp8_w_schema = HummingWeightSchema(
+            b_dtype="float8e4m3", weight_scale_type="tensor"
+        )
+        with (
+            patch("sglang.srt.utils.device.is_cuda", return_value=True),
+            patch("sglang.srt.utils.device.get_device_capability", return_value=(8, 0)),
+        ):
+            out_w80, out_in80, _, out_in80_tensors = (
+                _adapt_nvfp4_without_block_scaled_mma(
+                    fp8_w_schema,
+                    fp8_in,
+                    {"weight": fake_weight},
+                    static_in,
+                    torch.bfloat16,
+                )
+            )
+        self.assertIs(out_w80, fp8_w_schema)
+        self.assertEqual(out_in80.get_activation_bits(), 16)
+        self.assertEqual(out_in80_tensors, {})
 
 
 if __name__ == "__main__":

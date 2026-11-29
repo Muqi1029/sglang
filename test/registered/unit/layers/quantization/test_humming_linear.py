@@ -2,14 +2,18 @@
 
 import math
 import unittest
+from unittest.mock import patch
 
 import torch
 from humming.schema import HummingInputSchema, HummingWeightSchema
 from humming.utils.weight import dequantize_weight
 
+from sglang.srt.layers.linear import MergedColumnParallelLinear
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.quantization import humming as humming_mod
 from sglang.srt.layers.quantization.humming import (
+    HummingConfig,
     HummingLayerQuantizationConfig,
     HummingLinearMethod,
     HummingMoEMethod,
@@ -209,6 +213,60 @@ class TestHummingLinear(CustomTestCase):
                     reference = apply_reference_hadamard(weights, 32).cuda().float()
                     relative_error = (actual - reference).norm() / reference.norm()
                     self.assertLess(relative_error.item(), 0.15)
+
+    def test_chunked_nvfp4_requant_matches_unchunked(self):
+        group16, group32 = (
+            HummingWeightSchema(
+                b_dtype="float4e2m1",
+                weight_scale_group_size=g,
+                weight_scale_type="group",
+                weight_scale_2_type="none",
+            )
+            for g in (16, 32)
+        )
+        w = torch.randn(320, 256, dtype=torch.bfloat16, device="cuda")
+        tensors = group16.quant_tensor(w, group16, torch.bfloat16)
+        expected = group16.requant_tensors(tensors, group32, torch.bfloat16)
+        with patch.object(humming_mod, "_REQUANT_CHUNK_N", 128):
+            chunked = humming_mod.requant_humming_tensors_chunked(
+                group16, tensors, group32, torch.bfloat16
+            )
+        self.assertEqual(expected.keys(), chunked.keys())
+        for name in expected:
+            torch.testing.assert_close(chunked[name], expected[name], rtol=0, atol=0)
+
+    def test_a30_fp8_w8a16_fallback(self):
+        torch.manual_seed(7)
+        with patch(
+            "sglang.srt.utils.device.get_device_capability", return_value=(8, 0)
+        ):
+            h_cfg = HummingConfig(
+                {"quant_method": "fp8", "activation_scheme": "static"}
+            )
+            with torch.device("cuda"):
+                fp8_layer = MergedColumnParallelLinear(
+                    input_size=256,
+                    output_sizes=[128, 128],
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=h_cfg,
+                    parallel_group="replicated",
+                    prefix="model.layers.0.proj",
+                )
+                w_bf16 = torch.randn(256, 256, dtype=torch.bfloat16) * 0.25
+                fp8_layer.weight.data.copy_(w_bf16.to(torch.float8_e4m3fn))
+                fp8_layer.weight_scale.data.copy_(torch.tensor([0.5, 0.25]))
+                fp8_layer.input_scale.data.fill_(1.0)
+            ref_fp8_w = (
+                fp8_layer.weight.float()
+                * torch.tensor([0.5] * 128 + [0.25] * 128, device="cuda")[:, None]
+            )
+            fp8_layer.quant_method.process_weights_after_loading(fp8_layer)
+            self.assertEqual(fp8_layer.humming_metas[""].a_dtype.num_bits, 16)
+            x = torch.randn(16, 256, device="cuda", dtype=torch.bfloat16)
+            actual, _ = fp8_layer(x)
+            ref = x.float() @ ref_fp8_w.T
+            self.assertLess(((actual.float() - ref).norm() / ref.norm()).item(), 0.01)
 
 
 if __name__ == "__main__":
