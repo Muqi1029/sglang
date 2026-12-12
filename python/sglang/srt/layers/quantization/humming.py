@@ -843,6 +843,51 @@ class HummingConfig(QuantizationConfig):
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: "WeightsMapper"):
         self.hf_to_sglang_mapper = hf_to_sglang_mapper
 
+    def can_fuse_shared_expert(self) -> bool:
+        quantized_layers = self.full_config.get("quantized_layers")
+        if (
+            self.full_config.get("quant_method") not in ("modelopt", "modelopt_mixed")
+            or str(self.full_config.get("quant_algo") or "").upper()
+            != "MIXED_PRECISION"
+            or not isinstance(quantized_layers, dict)
+        ):
+            return True
+
+        def layer_scheme(prefix: str):
+            if self.is_layer_skipped(self.full_config, prefix):
+                return None
+            cfg = _modelopt_mixed_layer_config(self.full_config, prefix)
+            if cfg is None:
+                return None
+            return (
+                cfg.get("quant_method"),
+                cfg.get("quant_algo"),
+                cfg.get("is_w4a16"),
+                cfg.get("group_size"),
+                tuple(cfg.get("weight_block_size") or ()),
+            )
+
+        layers = {
+            key.split(".mlp.", 1)[0]
+            for key in quantized_layers
+            if ".mlp.experts" in key or ".mlp.shared_expert" in key
+        }
+        try:
+            for layer in layers:
+                routed = layer_scheme(f"{layer}.mlp.experts")
+                shared = f"{layer}.mlp.shared_expert"
+                if not any(
+                    key == shared or key.startswith(shared + ".")
+                    for key in quantized_layers
+                ):
+                    shared += "s"
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    if layer_scheme(f"{shared}.{proj}") != routed:
+                        return False
+        except ValueError:
+            return False
+        return True
+
     def is_layer_skipped(self, config: dict[str, Any], prefix: str):
         keys = ["ignored_layers", "ignore", "modules_to_not_convert"]
         ignored_layers = self.get_from_keys_or(config, keys, []) or []

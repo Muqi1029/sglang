@@ -454,6 +454,36 @@ class TestHummingCheckpointConfig(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     mixed_config(layers).get_quant_config_for_layer(prefix, "linear")
 
+        # Shared-expert fusion requires matching precision on every projection.
+        self.assertFalse(
+            mixed_config(
+                {"model.layers.0.mlp.experts.0.gate_proj": nvfp4}
+            ).can_fuse_shared_expert()
+        )
+        self.assertTrue(
+            mixed_config(
+                {
+                    "model.layers.0.mlp.experts.0.gate_proj": nvfp4,
+                    "model.layers.0.mlp.shared_experts.gate_proj": nvfp4,
+                    "model.layers.0.mlp.shared_experts.up_proj": nvfp4,
+                    "model.layers.0.mlp.shared_experts.down_proj": nvfp4,
+                }
+            ).can_fuse_shared_expert()
+        )
+        self.assertFalse(
+            mixed_config(
+                {
+                    "model.layers.0.mlp.experts.0.gate_proj": nvfp4,
+                    "model.layers.0.mlp.shared_experts.gate_proj": nvfp4,
+                    "model.layers.0.mlp.shared_experts.up_proj": nvfp4,
+                    "model.layers.0.mlp.shared_experts.down_proj": {
+                        "quant_algo": "W4A16_NVFP4",
+                        "group_size": 16,
+                    },
+                }
+            ).can_fuse_shared_expert()
+        )
+
     def test_nvfp4_adaptation_preserves_non_nvfp4_four_bit_schemas(self):
         from humming.schema import HummingInputSchema, HummingWeightSchema
 
