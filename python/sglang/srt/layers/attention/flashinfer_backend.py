@@ -415,6 +415,14 @@ class FlashInferAttnBackend(AttentionBackend):
             and self.decode_kv_access.kind
             == KVCacheAttentionAccessKind.DEQUANT_WORKSPACE
         )
+        self.prefill_uses_native_fp4 = (
+            self.prefill_kv_access is not None
+            and self.prefill_kv_access.kind == KVCacheAttentionAccessKind.NATIVE_FP4
+        )
+        self.decode_uses_native_fp4 = (
+            self.decode_kv_access is not None
+            and self.decode_kv_access.kind == KVCacheAttentionAccessKind.NATIVE_FP4
+        )
         self.is_nvfp4_kvcache = any(
             access is not None and access.scale_recipe == "nvfp4"
             for access in (self.prefill_kv_access, self.decode_kv_access)
@@ -422,24 +430,31 @@ class FlashInferAttnBackend(AttentionBackend):
         self.dq_page_table = None
         self.dq_paged_kernel_lens = None
         self.cpu_req_pool_indices = None
-        # FP4 fake-quant prefill/decode exposes an FP8 workspace to FlashInfer.
-        self.flashinfer_kv_cache_dtype = (
-            torch.float8_e4m3fn
-            if (
-                self.prefill_uses_dequant_workspace
-                or self.decode_uses_dequant_workspace
-            )
-            else model_runner.kv_cache_dtype
-        )
+        if self.prefill_uses_dequant_workspace or self.decode_uses_dequant_workspace:
+            # FP4 fake-quant prefill/decode exposes an FP8 workspace to FlashInfer.
+            self.flashinfer_kv_cache_dtype = torch.float8_e4m3fn
+        elif self.prefill_uses_native_fp4 or self.decode_uses_native_fp4:
+            # FlashInfer FA2 native NVFP4 kernels read packed uint8 KV paired
+            # with FP8 E4M3 block scale factors (kv_cache_sf).
+            self.flashinfer_kv_cache_dtype = torch.uint8
+        else:
+            self.flashinfer_kv_cache_dtype = model_runner.kv_cache_dtype
 
         # Parse constants
-        self.decode_use_tensor_cores = should_use_tensor_core(
-            kv_cache_dtype=self.flashinfer_kv_cache_dtype,
-            num_attention_heads=model_runner.model_config.num_attention_heads
-            // get_parallel().attn_tp_size,
-            num_kv_heads=model_runner.model_config.get_num_kv_heads(
-                get_parallel().attn_tp_size, get_parallel().attn_dcp_size
-            ),
+        # FlashInfer's non-Tensor-Core decode kernel does not support packed
+        # NVFP4 KV (head_dim_vo == head_dim_qk // 2 in storage), so native NVFP4
+        # decode must always use the Tensor Core FA2 template.
+        self.decode_use_tensor_cores = (
+            True
+            if self.decode_uses_native_fp4
+            else should_use_tensor_core(
+                kv_cache_dtype=self.flashinfer_kv_cache_dtype,
+                num_attention_heads=model_runner.model_config.num_attention_heads
+                // get_parallel().attn_tp_size,
+                num_kv_heads=model_runner.model_config.get_num_kv_heads(
+                    get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+                ),
+            )
         )
         self.page_size = model_runner.page_size
         self.skip_prefill = skip_prefill
@@ -679,8 +694,8 @@ class FlashInferAttnBackend(AttentionBackend):
             return "K and V head dims must match"
         if not check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
             return "prefill CUDA graphs must be disabled"
-        if self.prefill_uses_dequant_workspace:
-            return "KV caches read through a dequant workspace are not supported"
+        if self.prefill_uses_dequant_workspace or self.prefill_uses_native_fp4:
+            return "FP4 quantized KV caches are not supported with prefill CP"
         # Unified MHA views label token-major NHD rows as page_major.
         if not all(
             isinstance(view, MHAKVView)
@@ -1025,6 +1040,7 @@ class FlashInferAttnBackend(AttentionBackend):
             # Host-rebuilt layout only matches full attention (single wrapper);
             # SWA/cross-attn keep the plain plan().
             and self.dispatch_reason is None
+            and not self.prefill_uses_native_fp4
         ):
             # Like decode: swap in fast_prefill_plan for replay, after the real
             # plan() above set up _cached_module (host metadata supplied per-replay
@@ -1042,6 +1058,7 @@ class FlashInferAttnBackend(AttentionBackend):
             # Host-rebuilt layout only matches full attention (single wrapper);
             # SWA/cross-attn keep the plain plan().
             and self.dispatch_reason is None
+            and not self.prefill_uses_native_fp4
         ):
             # DFLASH target-verify replays are shape-static per
             # (bs, draft_token_num): qo_indptr is a constant arange stride of
@@ -1169,6 +1186,93 @@ class FlashInferAttnBackend(AttentionBackend):
         if self.kv_cache_quant_method.needs_global_scale():
             return None, None
         return layer.k_scale, layer.v_scale
+
+    def _get_native_nvfp4_kv_and_scales(self, layer: RadixAttention):
+        """Return 4D NHD (page_size=1) packed KV, FP8 E4M3 block scale factors,
+        and per-layer global BMM scales for FlashInfer FA2 native NVFP4."""
+        k_fp4, v_fp4, k_sf, v_sf = self.token_to_kv_pool.get_raw_kv_buffer(
+            layer.layer_id
+        )
+        kv_cache = (
+            k_fp4.view(-1, 1, layer.tp_k_head_num, layer.head_dim // 2),
+            v_fp4.view(-1, 1, layer.tp_v_head_num, layer.v_head_dim // 2),
+        )
+        kv_cache_sf = (
+            k_sf.view(-1, 1, layer.tp_k_head_num, layer.head_dim // 16),
+            v_sf.view(-1, 1, layer.tp_v_head_num, layer.v_head_dim // 16),
+        )
+        k_scale, v_scale = self.kv_cache_quant_method.get_bmm_scales(layer.layer_id)
+        return kv_cache, kv_cache_sf, k_scale, v_scale
+
+    @staticmethod
+    def _run_prefill_native_nvfp4(
+        wrapper: BatchPrefillWithPagedKVCacheWrapper,
+        q: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor],
+        kv_cache_sf: tuple[torch.Tensor, torch.Tensor],
+        *,
+        causal: bool,
+        sm_scale: float,
+        window_left: int,
+        logits_soft_cap: Optional[float],
+        k_scale: float,
+        v_scale: float,
+        return_lse: bool = False,
+    ):
+        # FlashInfer's legacy forward()/forward_return_lse() helpers do not
+        # accept kv_cache_sf; configure the same per-layer wrapper state and
+        # call run()/run_return_lse() directly.
+        wrapper._causal = causal
+        wrapper._pos_encoding_mode = "NONE"
+        wrapper._use_fp16_qk_reduction = False
+        wrapper._window_left = window_left
+        wrapper._logits_soft_cap = logits_soft_cap
+        wrapper._sm_scale = sm_scale
+        wrapper._rope_scale = None
+        wrapper._rope_theta = None
+        if return_lse:
+            return wrapper.run_return_lse(
+                q,
+                kv_cache,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                kv_cache_sf=kv_cache_sf,
+            )
+        return wrapper.run(
+            q,
+            kv_cache,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            kv_cache_sf=kv_cache_sf,
+        )
+
+    @staticmethod
+    def _run_decode_native_nvfp4(
+        wrapper: BatchDecodeWithPagedKVCacheWrapper,
+        q: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor],
+        kv_cache_sf: tuple[torch.Tensor, torch.Tensor],
+        *,
+        sm_scale: float,
+        logits_soft_cap: Optional[float],
+        k_scale: float,
+        v_scale: float,
+    ):
+        # Mirror BatchDecodeWithPagedKVCacheWrapper.forward() while passing
+        # kv_cache_sf to run().
+        wrapper._pos_encoding_mode = "NONE"
+        wrapper._window_left = -1
+        wrapper._logits_soft_cap = logits_soft_cap
+        wrapper._sm_scale = sm_scale
+        wrapper._rope_scale = None
+        wrapper._rope_theta = None
+        return wrapper.run(
+            q,
+            kv_cache,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            kv_cache_sf=kv_cache_sf,
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         if is_cp_active(forward_batch):
@@ -1617,12 +1721,16 @@ class FlashInferAttnBackend(AttentionBackend):
 
         q = q.contiguous()
 
-        assert not (self.prefill_uses_dequant_workspace and layer.is_cross_attention), (
-            "FP4 dequant KV cache is not supported for cross-attention"
-        )
+        assert not (
+            (self.prefill_uses_dequant_workspace or self.prefill_uses_native_fp4)
+            and layer.is_cross_attention
+        ), "FP4 KV cache is not supported for cross-attention"
 
         # We perform dequant for chunk prefill/cache reuse.
         pool = self.token_to_kv_pool
+        kv_cache_sf = None
+        k_scale = layer.k_scale_float
+        v_scale = layer.v_scale_float
         if self.prefill_uses_dequant_workspace:
             kv_cache = pool.get_flashinfer_dequant_workspace_kv_buffer(
                 layer,
@@ -1635,6 +1743,10 @@ class FlashInferAttnBackend(AttentionBackend):
                 use_ragged=self.forward_metadata.use_ragged,
                 k_cur=k,
                 v_cur=v,
+            )
+        elif self.prefill_uses_native_fp4:
+            kv_cache, kv_cache_sf, k_scale, v_scale = (
+                self._get_native_nvfp4_kv_and_scales(layer)
             )
         else:
             kv_cache = self.kv_layers.read(layer.layer_id).kv()
@@ -1661,25 +1773,41 @@ class FlashInferAttnBackend(AttentionBackend):
                 not layer.is_cross_attention
                 and layer.attn_type != AttentionType.ENCODER_ONLY
             )
-            o = prefill_wrapper_paged.forward(
-                q.view(-1, layer.tp_q_head_num, layer.head_dim),
-                kv_cache,
-                causal=causal,
-                sm_scale=layer.scaling,
-                window_left=paged_window_left,
-                logits_soft_cap=logits_soft_cap,
-                # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
-                k_scale=layer.k_scale_float,
-                v_scale=layer.v_scale_float,
-            )
+            if self.prefill_uses_native_fp4:
+                o = self._run_prefill_native_nvfp4(
+                    prefill_wrapper_paged,
+                    q.view(-1, layer.tp_q_head_num, layer.head_dim),
+                    kv_cache,
+                    kv_cache_sf,
+                    causal=causal,
+                    sm_scale=layer.scaling,
+                    window_left=paged_window_left,
+                    logits_soft_cap=logits_soft_cap,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                )
+            else:
+                o = prefill_wrapper_paged.forward(
+                    q.view(-1, layer.tp_q_head_num, layer.head_dim),
+                    kv_cache,
+                    causal=causal,
+                    sm_scale=layer.scaling,
+                    window_left=paged_window_left,
+                    logits_soft_cap=logits_soft_cap,
+                    # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                )
         else:
             # If `k`/`v` are not explicitly provided, fall back to the KV cache stored in
             # `self.token_to_kv_pool` for this layer. This enables attention over
             # previously cached context without re-materializing KV tensors (e.g., the
             # IQuestLoopCoder path uses token_to_kv_pool as the KV source).
             if k is None and v is None:
-                assert not self.prefill_uses_dequant_workspace, (
-                    "KV cache must be provided for ragged attention when using FP4 dequant KV cache"
+                assert not (
+                    self.prefill_uses_dequant_workspace or self.prefill_uses_native_fp4
+                ), (
+                    "KV cache must be provided for ragged attention when using FP4 KV cache"
                 )
                 k = self.kv_layers.read(layer.layer_id).kv()[0]
                 v = self.kv_layers.read(layer.layer_id).kv()[1]
@@ -1728,17 +1856,32 @@ class FlashInferAttnBackend(AttentionBackend):
                     window_left=swa_window_left,
                     logits_soft_cap=logits_soft_cap,
                 )
-                o2, s2 = prefill_wrapper_paged.forward_return_lse(
-                    q.view(-1, layer.tp_q_head_num, layer.head_dim),
-                    kv_cache,
-                    causal=False,
-                    sm_scale=layer.scaling,
-                    window_left=paged_window_left,
-                    logits_soft_cap=logits_soft_cap,
-                    # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
-                    k_scale=layer.k_scale_float,
-                    v_scale=layer.v_scale_float,
-                )
+                if self.prefill_uses_native_fp4:
+                    o2, s2 = self._run_prefill_native_nvfp4(
+                        prefill_wrapper_paged,
+                        q.view(-1, layer.tp_q_head_num, layer.head_dim),
+                        kv_cache,
+                        kv_cache_sf,
+                        causal=False,
+                        sm_scale=layer.scaling,
+                        window_left=paged_window_left,
+                        logits_soft_cap=logits_soft_cap,
+                        k_scale=k_scale,
+                        v_scale=v_scale,
+                        return_lse=True,
+                    )
+                else:
+                    o2, s2 = prefill_wrapper_paged.forward_return_lse(
+                        q.view(-1, layer.tp_q_head_num, layer.head_dim),
+                        kv_cache,
+                        causal=False,
+                        sm_scale=layer.scaling,
+                        window_left=paged_window_left,
+                        logits_soft_cap=logits_soft_cap,
+                        # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
+                        k_scale=k_scale,
+                        v_scale=v_scale,
+                    )
 
                 o, _ = _safe_merge_state(o1, s1, o2, s2)
 
@@ -1803,19 +1946,41 @@ class FlashInferAttnBackend(AttentionBackend):
                     ),
                 )
             )
+            o = decode_wrapper.forward(
+                q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                kv_cache,
+                sm_scale=layer.scaling,
+                logits_soft_cap=layer.logit_cap,
+                # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
+                k_scale=layer.k_scale_float,
+                v_scale=layer.v_scale_float,
+            )
+        elif self.decode_uses_native_fp4:
+            kv_cache, kv_cache_sf, k_scale, v_scale = (
+                self._get_native_nvfp4_kv_and_scales(layer)
+            )
+            o = self._run_decode_native_nvfp4(
+                decode_wrapper,
+                q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                kv_cache,
+                kv_cache_sf,
+                sm_scale=layer.scaling,
+                logits_soft_cap=layer.logit_cap,
+                k_scale=k_scale,
+                v_scale=v_scale,
+            )
         else:
             kv_cache = self.kv_layers.read(layer.layer_id).kv()
-
-        # Call the wrapped function
-        o = decode_wrapper.forward(
-            q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-            kv_cache,
-            sm_scale=layer.scaling,
-            logits_soft_cap=layer.logit_cap,
-            # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
-            k_scale=layer.k_scale_float,
-            v_scale=layer.v_scale_float,
-        )
+            # Call the wrapped function
+            o = decode_wrapper.forward(
+                q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                kv_cache,
+                sm_scale=layer.scaling,
+                logits_soft_cap=layer.logit_cap,
+                # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
+                k_scale=layer.k_scale_float,
+                v_scale=layer.v_scale_float,
+            )
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
@@ -3098,7 +3263,7 @@ def should_use_tensor_core(
 
     # For Flashinfer, a GQA group size of at least 4 is needed to efficiently
     # use Tensor Cores, as it fuses the head group with the token dimension in MMA.
-    if kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+    if kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e5m2, torch.uint8):
         return True
     elif kv_cache_dtype in (torch.float16, torch.half, torch.bfloat16):
         return gqa_group_size >= 4

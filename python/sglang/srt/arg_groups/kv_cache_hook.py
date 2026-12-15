@@ -17,6 +17,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution, resolution_resul
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.kvfp4_tensor import is_ada_or_hopper_nvfp4_platform
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
@@ -56,9 +57,59 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
         raise ValueError(
             "--kv-cache-dtype=nvfp4 does not support deterministic inference "
             "(--enable-deterministic-inference or --rl-on-policy-target): NVFP4 "
-            "decode requires trtllm_mha, which is not batch-invariant. Use "
-            "--kv-cache-dtype fp8_e4m3 or auto."
+            "attention is not batch-invariant. Use --kv-cache-dtype fp8_e4m3 or auto."
         )
+
+    platform = get_platform()
+    if is_ada_or_hopper_nvfp4_platform(platform):
+        if requested_dtype == "auto":
+            requested_dtype = "nvfp4"
+        elif requested_dtype != "nvfp4":
+            raise ValueError(
+                f"--prefill-kv-cache-dequant-dtype={requested_dtype} is not supported "
+                "on Ada (SM89) / Hopper (SM90); NVFP4 KV cache runs natively on "
+                "FlashInfer FA2 without an FP8 dequant workspace. Use "
+                "--prefill-kv-cache-dequant-dtype=auto or nvfp4."
+            )
+
+        explicit_backend = cfg.attention_backend
+        if explicit_backend not in (None, "flashinfer"):
+            raise ValueError(
+                "NVFP4 KV cache on Ada (SM89) / Hopper (SM90) requires "
+                f"--attention-backend=flashinfer; got {explicit_backend!r}. "
+                "Remove the backend option; NVFP4 selects FlashInfer automatically."
+            )
+        explicit_prefill_backend = cfg.prefill_attention_backend
+        if explicit_prefill_backend not in (None, "flashinfer"):
+            raise ValueError(
+                "NVFP4 KV cache on Ada (SM89) / Hopper (SM90) requires "
+                f"--prefill-attention-backend=flashinfer; got "
+                f"{explicit_prefill_backend!r}. Remove the backend option; NVFP4 "
+                "selects FlashInfer automatically."
+            )
+        explicit_decode_backend = cfg.decode_attention_backend
+        if explicit_decode_backend not in (None, "flashinfer"):
+            raise ValueError(
+                "NVFP4 KV cache on Ada (SM89) / Hopper (SM90) requires "
+                f"--decode-attention-backend=flashinfer; got "
+                f"{explicit_decode_backend!r}. Remove the backend option; NVFP4 "
+                "selects FlashInfer automatically."
+            )
+
+        updates = {
+            "prefill_attention_backend": "flashinfer",
+            "decode_attention_backend": "flashinfer",
+        }
+        if cfg.prefill_kv_cache_dequant_dtype == "auto":
+            updates["prefill_kv_cache_dequant_dtype"] = "nvfp4"
+        declare_resolution(
+            server_args, "_handle_nvfp4_prefill_kv_dequant_dtype", **updates
+        )
+        logger.info(
+            "NVFP4 KV cache on Ada/Hopper: Humming quantization with native "
+            "FlashInfer FA2 attention (prefill & decode)."
+        )
+        return
 
     if requested_dtype == "auto":
         explicit_backend = cfg.prefill_attention_backend or cfg.attention_backend
@@ -241,11 +292,14 @@ def handle_kv4_compatibility(server_args: Any) -> None:
     attention_backend = resolved_view(server_args).attention_backend
 
     if get_platform().is_cuda:
+        platform = get_platform()
+        is_ada_hopper_nvfp4 = is_ada_or_hopper_nvfp4_platform(platform)
         if cfg.kv_cache_dtype == "nvfp4" and not (
-            get_platform().is_sm100 or get_platform().is_sm120
+            platform.is_sm100 or platform.is_sm120 or is_ada_hopper_nvfp4
         ):
             raise RuntimeError(
-                "--kv-cache-dtype=nvfp4 requires Blackwell SM100 or SM120. "
+                "--kv-cache-dtype=nvfp4 requires Ada (SM89), Hopper (SM90), or "
+                "Blackwell (SM100/SM120). "
                 "Use --kv-cache-dtype=fp4_mx_block16 for the block-size-16 FP4 recipe."
             )
         if cfg.enable_unified_memory:
@@ -254,6 +308,58 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "the unified MHA pool does not allocate FP4 block scales or "
                 "the prefill dequant workspace."
             )
+
+        uses_ada_hopper_nvfp4 = cfg.kv_cache_dtype == "nvfp4" and is_ada_hopper_nvfp4
+        if uses_ada_hopper_nvfp4:
+            if uses_mla:
+                raise ValueError(
+                    "--kv-cache-dtype=nvfp4 on Ada (SM89) / Hopper (SM90) does not "
+                    "support MLA models."
+                )
+            speculative_algorithm = (
+                cfg.speculative_algorithm.upper()
+                if cfg.speculative_algorithm is not None
+                else None
+            )
+            if speculative_algorithm in ("DFLASH", "DSPARK"):
+                raise ValueError(
+                    "Ada/Hopper NVFP4 speculative decoding does not yet support "
+                    f"{speculative_algorithm}: prefix-valid KV commit does not "
+                    "support quantized FP4 pools."
+                )
+            uses_draft_model = speculative_algorithm not in (None, "NGRAM")
+            if uses_draft_model:
+                draft_backend = cfg.speculative_draft_attention_backend
+                if draft_backend is None:
+                    declare_resolution(
+                        server_args,
+                        "_handle_kv4_compatibility",
+                        speculative_draft_attention_backend="flashinfer",
+                    )
+                elif draft_backend != "flashinfer":
+                    raise ValueError(
+                        "Ada/Hopper NVFP4 speculative decoding requires "
+                        "--speculative-draft-attention-backend=flashinfer; got "
+                        f"{draft_backend!r}."
+                    )
+            if cfg.enable_hierarchical_cache or cfg.enable_lmcache:
+                raise ValueError(
+                    "Ada/Hopper NVFP4 KV cache does not yet support hierarchical "
+                    "KV cache or LMCache because their host pools do not preserve "
+                    "per-block FP4 scales."
+                )
+            if (
+                prefill_backend != "flashinfer"
+                or decode_backend != "flashinfer"
+                or attention_backend != "flashinfer"
+            ):
+                raise ValueError(
+                    "NVFP4 KV cache on Ada (SM89) / Hopper (SM90) requires the "
+                    "flashinfer attention backend; got "
+                    f"attention_backend={attention_backend!r}, "
+                    f"prefill={prefill_backend!r}, decode={decode_backend!r}."
+                )
+            return
 
         # SM100 trtllm_mha owns physical, kernel-native NVFP4 scales. The
         # transfer and host-tier pools do not preserve that layout yet. Keep

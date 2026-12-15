@@ -64,6 +64,7 @@ __all__ = [
     "is_sm100_or_sm110_supported",
     "is_sm110_supported",
     "is_sm80_supported",
+    "is_sm89_supported",
     "is_sm90_supported",
     "is_sm120",
     "is_sm121",
@@ -360,6 +361,15 @@ def is_sm80_supported() -> bool:
     return _check_cuda_device_version(
         device_capability_majors=[8], cuda_version=(11, 0)
     )
+
+
+@lru_cache(maxsize=1)
+def is_sm89_supported() -> bool:
+    if not is_cuda():
+        return False
+    return get_device_sm() == 89 and tuple(
+        map(int, torch.version.cuda.split(".")[:2])
+    ) >= (11, 8)
 
 
 @lru_cache(maxsize=1)

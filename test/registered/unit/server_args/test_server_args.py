@@ -1958,6 +1958,203 @@ class TestKV4Compatibility(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "enable-unified-memory"):
             handle_kv4_compatibility(args)
 
+    def test_ada_and_hopper_nvfp4_auto_routes_to_flashinfer_native(self):
+        for label, plat in (
+            (
+                "sm89",
+                dict(
+                    is_cuda=True,
+                    is_sm89=True,
+                    is_sm90=False,
+                    is_sm100=False,
+                    is_sm120=False,
+                ),
+            ),
+            (
+                "sm90",
+                dict(
+                    is_cuda=True,
+                    is_sm89=False,
+                    is_sm90=True,
+                    is_sm100=False,
+                    is_sm120=False,
+                ),
+            ),
+        ):
+            with self.subTest(platform=label), override_platform(**plat):
+                args = self._make_unrouted_nvfp4_args()
+                handle_nvfp4_prefill_kv_dequant_dtype(args)
+                self.assertEqual(
+                    resolution_result(args, "prefill_kv_cache_dequant_dtype"), "nvfp4"
+                )
+                self.assertEqual(
+                    resolution_result(args, "prefill_attention_backend"), "flashinfer"
+                )
+                self.assertEqual(
+                    resolution_result(args, "decode_attention_backend"), "flashinfer"
+                )
+
+                args_explicit = self._make_unrouted_nvfp4_args(
+                    prefill_kv_cache_dequant_dtype="nvfp4",
+                    attention_backend="flashinfer",
+                )
+                handle_nvfp4_prefill_kv_dequant_dtype(args_explicit)
+                handle_kv4_compatibility(args_explicit)
+
+    def test_ada_and_hopper_nvfp4_rejects_fp8_dequant_and_non_flashinfer_backends(self):
+        for label, plat in (
+            (
+                "sm89",
+                dict(
+                    is_cuda=True,
+                    is_sm89=True,
+                    is_sm90=False,
+                    is_sm100=False,
+                    is_sm120=False,
+                ),
+            ),
+            (
+                "sm90",
+                dict(
+                    is_cuda=True,
+                    is_sm89=False,
+                    is_sm90=True,
+                    is_sm100=False,
+                    is_sm120=False,
+                ),
+            ),
+        ):
+            with self.subTest(platform=label), override_platform(**plat):
+                args_fp8 = self._make_unrouted_nvfp4_args(
+                    prefill_kv_cache_dequant_dtype="fp8_e4m3"
+                )
+                with self.assertRaisesRegex(ValueError, "not supported"):
+                    handle_nvfp4_prefill_kv_dequant_dtype(args_fp8)
+
+                args_bad_attn = self._make_unrouted_nvfp4_args(
+                    attention_backend="trtllm_mha"
+                )
+                with self.assertRaisesRegex(ValueError, "attention-backend=flashinfer"):
+                    handle_nvfp4_prefill_kv_dequant_dtype(args_bad_attn)
+
+                args_bad_prefill = self._make_unrouted_nvfp4_args(
+                    prefill_attention_backend="fa3"
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "prefill-attention-backend=flashinfer"
+                ):
+                    handle_nvfp4_prefill_kv_dequant_dtype(args_bad_prefill)
+
+                args_bad_decode = self._make_unrouted_nvfp4_args(
+                    decode_attention_backend="trtllm_mha"
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "decode-attention-backend=flashinfer"
+                ):
+                    handle_nvfp4_prefill_kv_dequant_dtype(args_bad_decode)
+
+                args_det = self._make_unrouted_nvfp4_args(
+                    enable_deterministic_inference=True
+                )
+                with self.assertRaisesRegex(ValueError, "deterministic inference"):
+                    handle_nvfp4_prefill_kv_dequant_dtype(args_det)
+
+    def test_ada_and_hopper_nvfp4_compatibility_checks(self):
+        for label, plat in (
+            (
+                "sm89",
+                dict(
+                    is_cuda=True,
+                    is_sm89=True,
+                    is_sm90=False,
+                    is_sm100=False,
+                    is_sm120=False,
+                ),
+            ),
+            (
+                "sm90",
+                dict(
+                    is_cuda=True,
+                    is_sm89=False,
+                    is_sm90=True,
+                    is_sm100=False,
+                    is_sm120=False,
+                ),
+            ),
+        ):
+            with self.subTest(platform=label), override_platform(**plat):
+                args_ok = ServerArgs(
+                    model_path="dummy",
+                    kv_cache_dtype="nvfp4",
+                    attention_backend="flashinfer",
+                )
+                handle_kv4_compatibility(args_ok)
+
+                with patch(
+                    "sglang.srt.arg_groups.kv_cache_hook.use_mla_backend",
+                    return_value=True,
+                ):
+                    with self.assertRaisesRegex(ValueError, "MLA"):
+                        handle_kv4_compatibility(args_ok)
+
+                for opt in ("enable_hierarchical_cache", "enable_lmcache"):
+                    args_host = ServerArgs(
+                        model_path="dummy",
+                        kv_cache_dtype="nvfp4",
+                        attention_backend="flashinfer",
+                        **{opt: True},
+                    )
+                    with self.assertRaisesRegex(ValueError, "host pools"):
+                        handle_kv4_compatibility(args_host)
+
+                for algo in ("DFLASH", "DSPARK"):
+                    args_spec = ServerArgs(
+                        model_path="dummy",
+                        kv_cache_dtype="nvfp4",
+                        attention_backend="flashinfer",
+                        speculative_algorithm=algo,
+                    )
+                    with self.assertRaisesRegex(ValueError, algo):
+                        handle_kv4_compatibility(args_spec)
+
+                args_eagle = ServerArgs(
+                    model_path="dummy",
+                    kv_cache_dtype="nvfp4",
+                    attention_backend="flashinfer",
+                    speculative_algorithm="EAGLE",
+                )
+                handle_kv4_compatibility(args_eagle)
+                self.assertEqual(
+                    resolution_result(
+                        args_eagle, "speculative_draft_attention_backend"
+                    ),
+                    "flashinfer",
+                )
+
+                args_eagle_bad_draft = ServerArgs(
+                    model_path="dummy",
+                    kv_cache_dtype="nvfp4",
+                    attention_backend="flashinfer",
+                    speculative_algorithm="EAGLE",
+                    speculative_draft_attention_backend="trtllm_mha",
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "speculative-draft-attention-backend=flashinfer"
+                ):
+                    handle_kv4_compatibility(args_eagle_bad_draft)
+
+    @override_platform(
+        is_cuda=True, is_sm89=False, is_sm90=False, is_sm100=False, is_sm120=False
+    )
+    def test_nvfp4_rejects_ampere_and_older_gpus(self):
+        args = ServerArgs(
+            model_path="dummy",
+            kv_cache_dtype="nvfp4",
+            attention_backend="flashinfer",
+        )
+        with self.assertRaisesRegex(RuntimeError, "Ada \\(SM89\\), Hopper \\(SM90\\)"):
+            handle_kv4_compatibility(args)
+
 
 _PLATFORM_KV_CACHE_DTYPE = "example_platform_kv"
 

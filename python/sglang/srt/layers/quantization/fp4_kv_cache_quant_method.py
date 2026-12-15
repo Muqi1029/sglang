@@ -41,7 +41,10 @@ from typing import Iterable, Optional
 import torch
 from torch import Tensor
 
-from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_MAX
+from sglang.srt.layers.quantization.kvfp4_tensor import (
+    E2M1_MAX,
+    is_ada_or_hopper_nvfp4_platform,
+)
 from sglang.srt.runtime_context import get_platform
 
 
@@ -443,11 +446,17 @@ class CPUFP8KVCacheMethod(KVCacheQuantMethodBase):
 class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
     """NVFP4 two-level scaling: global FP32 + per-block FP8 E4M3.
 
-    Supported on SM100 and SM120.
+    Supported on Blackwell (SM100/SM120) via FlashInfer + TRT-LLM MHA and on
+    Ada (SM89) / Hopper (SM90) via Humming quantization + native FlashInfer FA2.
     """
 
     name = "nvfp4"
     SCALE_BLOCK_SIZE = 16
+
+    def attention_accesses(self) -> tuple[KVCacheAttentionAccess, ...]:
+        if is_ada_or_hopper_nvfp4_platform(get_platform()):
+            return _NVFP4_FLASHINFER_NATIVE_ACCESSES
+        return super().attention_accesses()
 
     def __init__(
         self,
@@ -927,6 +936,7 @@ _FP8_E4M3 = torch.float8_e4m3fn
 _TORCH_FP4 = getattr(torch, "float4_e2m1fn_x2", None)
 _BF16 = torch.bfloat16
 _NVFP4_DQ_KV_PREFILL_BACKENDS = frozenset({"flashinfer"})
+_NVFP4_FLASHINFER_NATIVE_BACKENDS = frozenset({"flashinfer"})
 _NVFP4_KV_PREFILL_BACKENDS = frozenset({"trtllm_mha"})
 _NVFP4_KV_DECODE_BACKENDS = frozenset({"trtllm_mha"})
 _FP4_MX_MHA_BACKENDS = frozenset(
@@ -1010,6 +1020,14 @@ KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]
         _plain(_DECODE, _FP4_MX_MHA_BACKENDS, _FP4_MX_SCALE, _BF16),
     ),
 }
+
+# Ada (SM89) / Hopper (SM90) NVFP4 KV cache uses Humming quantization with
+# FlashInfer FA2 native fused NVFP4 attention (token-linear FP8 E4M3 scales,
+# no dequant workspace).
+_NVFP4_FLASHINFER_NATIVE_ACCESSES: tuple[KVCacheAttentionAccess, ...] = (
+    _native_fp4(_PREFILL, _NVFP4_FLASHINFER_NATIVE_BACKENDS, _NVFP4_SCALE, torch.uint8),
+    _native_fp4(_DECODE, _NVFP4_FLASHINFER_NATIVE_BACKENDS, _NVFP4_SCALE, torch.uint8),
+)
 
 
 # Registry: explicit --kv-cache-dtype value -> method class.

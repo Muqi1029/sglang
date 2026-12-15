@@ -154,6 +154,8 @@ def store_nvfp4_kv_cache(
         )
     if loc.numel() != num_tokens:
         raise ValueError(f"loc has {loc.numel()} entries for {num_tokens} KV rows.")
+    if num_tokens == 0:
+        return
 
     # Compile-time-false branches do not dereference these placeholder pointers.
     linear_k = k_scale_linear_dst if store_linear else k_dst
